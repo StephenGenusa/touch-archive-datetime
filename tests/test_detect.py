@@ -1,13 +1,14 @@
 """Tests for header-based file-type detection."""
 
 import io
+import os
 import struct
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from touch_archive.detect import FileTypeDetector, split_extension
+from touch_archive.detect import FileTypeDetector, SignatureRule, split_extension
 from touch_archive.models import FileType
 
 
@@ -308,6 +309,88 @@ def test_lzma_rejects_bad_props(tmp_path: Path) -> None:
     assert _detect(tmp_path, bad, "x.tar.lzma") is None
 
 
-def test_sniff_does_no_io() -> None:
+def test_sniff_empty_and_zero_buffers_are_none() -> None:
     assert FileTypeDetector().sniff(b"") is None
     assert FileTypeDetector().sniff(b"\x00" * 40000) is None
+
+
+def test_sniff_ignores_seek_only_formats() -> None:
+    iso = bytearray(40 * 1024)
+    iso[32769:32774] = b"CD001"
+    udf = bytearray(40 * 1024)
+    udf[32769:32774] = b"BEA01"
+    udf[34817:34822] = b"NSR02"
+    vhd = b"\x00" * 512 + b"conectix" + b"\x00" * 504
+    dmg = b"\x00" * 512 + b"koly" + struct.pack(">I", 4) + b"\x00" * 504
+    for buf in (bytes(iso), bytes(udf), vhd, dmg):
+        assert FileTypeDetector().sniff(buf) is None
+
+
+def test_pdf_marker_does_not_hide_appimage(tmp_path: Path) -> None:
+    hdr = _elf()
+    hdr.extend(b"\x00" * 0x200)
+    hdr[100:105] = b"%PDF-"
+    target = 0x200 + 64 * 2
+    data = bytes(hdr) + b"\x00" * (target - len(hdr)) + _squash() + b"\x00" * 64
+    assert _detect(tmp_path, data) is FileType.SQUASHFS
+
+
+def test_pdf_marker_does_not_hide_zip_sfx(tmp_path: Path) -> None:
+    stub = bytearray(b"MZ" + b"\x00" * 200)
+    stub[100:105] = b"%PDF-"
+    assert _detect(tmp_path, bytes(stub) + _zip_bytes(), "x.exe") is FileType.ZIP_SFX
+
+
+def test_pdf_leading_junk_tolerated() -> None:
+    assert FileTypeDetector().sniff(b"junk\n%PDF-1.4") is FileType.PDF
+
+
+def test_rule_requires_magic_or_validator() -> None:
+    with pytest.raises(ValueError, match="magic or a validator"):
+        SignatureRule(FileType.ZIP)
+
+
+@pytest.mark.parametrize(
+    ("cls_byte", "data_byte"), [(0, 1), (3, 1), (2, 0), (2, 3), (1, 0)]
+)
+def test_elf_bad_ident(tmp_path: Path, cls_byte: int, data_byte: int) -> None:
+    hdr = _elf()
+    hdr[4] = cls_byte
+    hdr[5] = data_byte
+    data = bytes(hdr) + b"\x00" * 400 + _squash()
+    assert _detect(tmp_path, data) is None
+
+
+def test_directory_is_none(tmp_path: Path) -> None:
+    assert FileTypeDetector().detect(tmp_path) is None
+
+
+def test_short_zero_file(tmp_path: Path) -> None:
+    assert _detect(tmp_path, b"\x00" * 100) is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"xar!" + struct.pack(">H", 27) + b"\x00" * 30,
+        b"ZOO 2.10 Archive.\x1a\x00\x00" + b"\x00" * 12,
+        b"SIT!" + b"\x00" * 20,
+        b"\xc7\x71" + b"\x00" * 30,
+    ],
+    ids=["xar-small-header", "zoo-no-tag", "sit-no-rlau", "cpio-implausible"],
+)
+def test_weak_magic_rejected(tmp_path: Path, data: bytes) -> None:
+    assert _detect(tmp_path, data) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_unreadable_file(tmp_path: Path) -> None:
+    path = tmp_path / "locked.bin"
+    path.write_bytes(b"PK\x03\x04")
+    path.chmod(0)
+    try:
+        if os.access(path, os.R_OK):
+            pytest.skip("running with permission overrides")
+        assert FileTypeDetector().detect(path) is None
+    finally:
+        path.chmod(0o600)

@@ -33,7 +33,6 @@ _HEIF_BRANDS: Final[frozenset[bytes]] = frozenset(
     {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis"}
 )
 _LZH_RE: Final[re.Pattern[bytes]] = re.compile(rb"-(?:lh[0-7d]|lz[s45]|pm[0-2])-\Z")
-_BZIP2_LEVELS: Final[bytes] = b"123456789"
 _SIT_PREFIXES: Final[tuple[bytes, ...]] = (
     b"SIT!", b"ST46", b"ST50", b"ST60", b"ST65", b"STin", b"STi2", b"STi3", b"STi4",
 )  # fmt: skip
@@ -75,12 +74,20 @@ class SignatureRule:
             An empty tuple means "no fixed magic"; only the validator decides.
         offset: Offset in the header where each magic must appear.
         validator: Optional extra check called with ``(head, ext)``.
+
+    Raises:
+        ValueError: If the rule has neither magics nor a validator.
     """
 
     file_type: FileType
     magics: tuple[bytes, ...] = ()
     offset: int = 0
     validator: Validator | None = None
+
+    def __post_init__(self) -> None:
+        """Reject rules that would match every file."""
+        if not self.magics and self.validator is None:
+            raise ValueError("a rule needs a magic or a validator")
 
     def matches(self, head: bytes, ext: str) -> bool:
         """Return whether ``head`` satisfies this rule.
@@ -165,6 +172,9 @@ def _is_tar(head: bytes, _ext: str) -> bool:
 
 
 def _is_pdf(head: bytes, _ext: str) -> bool:
+    if head.startswith((b"\x7fELF", b"MZ")):
+        return False  # executables may embed the marker; let seek rules run
+    # Leading junk before %PDF- is tolerated, as in v2.
     return b"%PDF-" in head[:1024]
 
 
@@ -361,15 +371,15 @@ class FileTypeDetector:
     def _appimage(self, fh: BinaryIO, head: bytes, size: int) -> FileType | None:
         if head[8:11] != b"AI\x02" or len(head) < 64:
             return None
+        if head[4] not in (1, 2) or head[5] not in (1, 2):
+            return None
         end = ">" if head[5] == 2 else "<"
         if head[4] == 2:
             shoff = struct.unpack_from(f"{end}Q", head, 40)[0]
             entsize, count = struct.unpack_from(f"{end}HH", head, 58)
-        elif head[4] == 1:
+        else:
             shoff = struct.unpack_from(f"{end}I", head, 32)[0]
             entsize, count = struct.unpack_from(f"{end}HH", head, 46)
-        else:
-            return None
         offset = shoff + entsize * count
         if offset + 30 <= size and _squashfs_le_v4(self._read_at(fh, offset, 30)):
             return FileType.SQUASHFS
