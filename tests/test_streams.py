@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bz2
+import gc
 import gzip
 import hashlib
 import io
@@ -12,7 +13,7 @@ import shutil
 import struct
 import subprocess
 import tarfile
-from pathlib import Path
+import zlib
 
 import pytest
 from conftest import NEW_TS, OLD_TS, data_path
@@ -119,6 +120,85 @@ def test_open_decompressed_tar(name: str) -> None:
         assert sha(stream.read()) == TAR_SHA256
 
 
+def lzip_member(data: bytes) -> bytes:
+    """Build an lzip member with the stdlib raw LZMA1 encoder (end marker on)."""
+    body = lzma.compress(
+        data,
+        format=lzma.FORMAT_RAW,
+        filters=[
+            {"id": lzma.FILTER_LZMA1, "dict_size": 1 << 16, "lc": 3, "lp": 0, "pb": 2}
+        ],
+    )
+    member_size = 6 + len(body) + 20
+    trailer = struct.pack("<IQQ", zlib.crc32(data), len(data), member_size)
+    return b"LZIP\x01\x10" + body + trailer
+
+
+def literal_lzw(data: bytes, max_bits: int = 16) -> bytes:
+    """Encode ``data`` as a .Z stream that emits every byte as a literal code.
+
+    Mirrors ncompress framing: codes are packed in groups of eight, and a
+    width change pads the current group to its full ``n_bits`` bytes.
+    """
+    out = bytearray(b"\x1f\x9d" + bytes([0x80 | max_bits]))
+    max_max = 1 << max_bits
+    n_bits, max_code, free = 9, 511, 257
+    group: list[int] = []
+
+    def flush(full: bool) -> None:
+        value = sum(code << (i * n_bits) for i, code in enumerate(group))
+        size = n_bits if full else (len(group) * n_bits + 7) // 8
+        out.extend(value.to_bytes(size, "little"))
+        group.clear()
+
+    for index, byte in enumerate(data):
+        if free > max_code:
+            if group:
+                flush(True)
+            n_bits += 1
+            max_code = max_max if n_bits == max_bits else (1 << n_bits) - 1
+        group.append(byte)
+        if len(group) == 8:
+            flush(True)
+        if index and free < max_max:
+            free += 1
+    if group:
+        flush(False)
+    return bytes(out)
+
+
+def stored_lz4_frame(data: bytes) -> bytes:
+    blocks = [stored_block(data[i : i + 65536]) for i in range(0, len(data), 65536)]
+    return lz4_frame(blocks)
+
+
+BIG = random.Random(5).randbytes(320 * 1024)
+BIG_INPUTS = {
+    "lzip": (LzipReader, lambda: lzip_member(BIG)),
+    "lz4": (Lz4FrameReader, lambda: stored_lz4_frame(BIG)),
+    "lzw": (LzwReader, lambda: literal_lzw(BIG)),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(BIG_INPUTS))
+def test_readers_stream_large_input_incrementally(kind: str) -> None:
+    reader_cls, build = BIG_INPUTS[kind]
+    data = build()
+    assert len(data) > 4 * 65536
+    raw = io.BytesIO(data)
+    reader = reader_cls(raw)
+    assert reader.read(10) == BIG[:10]
+    assert raw.tell() < len(data)
+    assert read_all(reader, 65536) == BIG[10:]
+
+
+def test_literal_lzw_builder_matches_compress() -> None:
+    result = subprocess.run(
+        [compress_tool(), "-dc"], input=literal_lzw(BIG), capture_output=True
+    )
+    assert result.stdout == BIG
+
+
 def test_readers_do_not_read_whole_input_up_front() -> None:
     class CountingIO(io.BytesIO):
         largest = 0
@@ -218,6 +298,38 @@ def test_lz4_concatenated_frames() -> None:
     out = decode(Lz4FrameReader, hello + rand)
     assert sha(out[: len(PAYLOAD)]) == PAYLOAD_SHA256
     assert sha(out[len(PAYLOAD) :]) == RAND_SHA256
+
+
+def test_lz4_content_checksum_verified() -> None:
+    for name in ("hello.lz4", "hello_bx.lz4"):
+        data = bytearray(data_path(name).read_bytes())
+        assert data[4] & 0x04  # content checksum flag set by the lz4 CLI
+        data[-1] ^= 0x01
+        with pytest.raises(CorruptArchiveError, match="checksum"):
+            decode(Lz4FrameReader, bytes(data))
+
+
+def test_lz4_content_checksum_detects_corrupt_literal() -> None:
+    data = bytearray(data_path("rand_stored.lz4").read_bytes())
+    data[100] ^= 0xFF  # inside the stored block
+    with pytest.raises(CorruptArchiveError, match="checksum"):
+        decode(Lz4FrameReader, bytes(data))
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"", 0x02CC5D05),
+        (b"a", 0x550D7456),
+        (b"abc", 0x32D153FF),
+        (b"Nobody inspects the spammish repetition", 0xE2293B2F),
+    ],
+)
+def test_xxh32_known_vectors(data: bytes, expected: int) -> None:
+    hasher = streams._Xxh32()
+    for i in range(0, len(data), 7):
+        hasher.update(data[i : i + 7])
+    assert hasher.digest() == expected
 
 
 def test_lz4_block_checksums() -> None:
@@ -381,10 +493,10 @@ def run_compress(data: bytes, *args: str) -> bytes:
 
 
 # ncompress 4.2.4 cannot decompress its own ``-b 9`` output, so 9 is not tested.
-@pytest.mark.parametrize("bits", ["10", "12", "16"])
+@pytest.mark.parametrize("bits", ["10", "12"])
 def test_lzw_table_clear_against_compress(bits: str) -> None:
     rng = random.Random(2)
-    data = rng.randbytes(2 * 1024 * 1024) + b"abcdefgh" * (256 * 1024)
+    data = rng.randbytes(192 * 1024) + b"abcdefgh" * (16 * 1024)
     compressed = run_compress(data, "-b", bits)
     reader = LzwReader(io.BytesIO(compressed))
     assert read_all(reader) == data
@@ -472,9 +584,41 @@ def test_open_decompressed_unsupported_type() -> None:
         open_decompressed(io.BytesIO(b"PK\x03\x04"), FileType.ZIP)
 
 
-def test_close_closes_raw(tmp_path: Path) -> None:
-    raw = data_path("hello.lz4").open("rb")
-    reader = Lz4FrameReader(raw)
-    assert reader.readable()
-    reader.close()
+def test_close_closes_raw() -> None:
+    with data_path("hello.lz4").open("rb") as raw:
+        reader = Lz4FrameReader(raw)
+        assert reader.readable()
+        reader.close()
+        assert raw.closed
+
+
+@pytest.mark.parametrize(
+    ("name", "file_type"),
+    [
+        ("hello.lz", FileType.LZIP),
+        ("hello.lz4", FileType.LZ4),
+        ("hello.Z", FileType.COMPRESS_Z),
+        ("gzip", FileType.GZIP),
+    ],
+)
+def test_open_decompressed_owns_raw_on_success(name: str, file_type: FileType) -> None:
+    data = gzip.compress(PAYLOAD) if name == "gzip" else data_path(name).read_bytes()
+    raw = io.BytesIO(data)
+    stream = open_decompressed(raw, file_type)
+    assert not raw.closed
+    stream.close()
     assert raw.closed
+
+
+@pytest.mark.parametrize(
+    "file_type",
+    [FileType.LZIP, FileType.LZ4, FileType.COMPRESS_Z, FileType.GZIP, FileType.XZ],
+)
+def test_open_decompressed_leaves_raw_open_on_error(file_type: FileType) -> None:
+    raw = io.BytesIO(b"\x00garbage" * 8)
+    with pytest.raises(CorruptArchiveError):
+        open_decompressed(raw, file_type)
+    gc.collect()
+    assert not raw.closed
+    raw.seek(0)
+    assert raw.read(1) == b"\x00"

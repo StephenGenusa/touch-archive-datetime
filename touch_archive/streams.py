@@ -57,12 +57,22 @@ class _Input:
 
     def read(self, size: int) -> bytes:
         """Return up to ``size`` bytes; fewer only at end of input."""
-        while len(self._buf) - self._off < size:
-            if not self._refill():
+        if len(self._buf) - self._off >= size:
+            data = self._buf[self._off : self._off + size]
+            self._off += size
+            return data
+        collected = bytearray(self._buf[self._off :])
+        self._buf = b""
+        self._off = 0
+        while len(collected) < size:
+            chunk = self.raw.read(_CHUNK)
+            if not chunk:
                 break
-        data = self._buf[self._off : self._off + size]
-        self._off += len(data)
-        return data
+            collected += chunk
+        if len(collected) > size:
+            self._buf = bytes(collected[size:])
+            del collected[size:]
+        return bytes(collected)
 
     def read_chunk(self) -> bytes:
         """Return the buffered bytes, or the next chunk if none are buffered."""
@@ -110,6 +120,7 @@ class _DecodingReader(io.RawIOBase):
         self._pending = bytearray()
         self._pending_off = 0
         self._eof = False
+        self._owns_raw = True
 
     def readable(self) -> bool:
         """Return ``True``: the reader supports reading."""
@@ -141,9 +152,13 @@ class _DecodingReader(io.RawIOBase):
 
     def close(self) -> None:
         """Close the reader and the underlying stream."""
-        if not self.closed:
+        if not self.closed and self._owns_raw:
             self._in.raw.close()
         super().close()
+
+    def _release_raw(self) -> None:
+        """Stop owning the underlying stream: ``close()`` leaves it open."""
+        self._owns_raw = False
 
     @abstractmethod
     def _fill(self) -> bool:
@@ -288,9 +303,9 @@ class Lz4FrameReader(_DecodingReader):
     """Decode LZ4 frames (one or more, concatenated) incrementally.
 
     Implements the LZ4 frame format only; the legacy frame is rejected.
-    Skippable frames are skipped. Header, block and content checksums are
-    skipped rather than verified (xxHash32 in pure Python is too slow to be
-    worth it here). The declared content size, when present, is checked.
+    Skippable frames are skipped. The content checksum (xxHash32 of the
+    decoded frame) and the declared content size are verified when present.
+    The header checksum and block checksums are skipped, not verified.
     """
 
     def __init__(self, raw: BinaryIO) -> None:
@@ -308,6 +323,7 @@ class Lz4FrameReader(_DecodingReader):
         self._content_size: int | None = None
         self._block_max = 0
         self._produced = 0
+        self._hasher: _Xxh32 | None = None
         self._history = b""
 
     def _fill(self) -> bool:
@@ -330,6 +346,8 @@ class Lz4FrameReader(_DecodingReader):
         else:
             block = _lz4_decode_block(data, history, self._block_max)
         self._produced += len(block)
+        if self._hasher is not None:
+            self._hasher.update(block)
         self._pending += block
         if not self._independent:
             self._history = (history + block)[-_LZ4_WINDOW:]
@@ -370,18 +388,92 @@ class Lz4FrameReader(_DecodingReader):
         self._content_checksum = bool(flg & 0x04)
         self._block_max = block_max
         self._produced = 0
+        self._hasher = _Xxh32() if self._content_checksum else None
         self._history = b""
         self._in_frame = True
         return True
 
     def _end_frame(self) -> None:
         if self._content_checksum:
-            self._in.read_exact(4, "LZ4 content checksum")
+            stored = self._in.read_exact(4, "LZ4 content checksum")
+            assert self._hasher is not None
+            if struct.unpack("<I", stored)[0] != self._hasher.digest():
+                raise CorruptArchiveError("LZ4 content checksum mismatch")
         if self._content_size is not None and self._content_size != self._produced:
             raise CorruptArchiveError("LZ4 content size mismatch")
         self._in_frame = False
         self._history = b""
         self._frames += 1
+
+
+_XXH_P1: Final[int] = 2654435761
+_XXH_P2: Final[int] = 2246822519
+_XXH_P3: Final[int] = 3266489917
+_XXH_P4: Final[int] = 668265263
+_XXH_P5: Final[int] = 374761393
+_U32: Final[int] = 0xFFFFFFFF
+_XXH_STRIPE: Final[struct.Struct] = struct.Struct("<4I")
+
+
+def _rotl32(value: int, bits: int) -> int:
+    return ((value << bits) | (value >> (32 - bits))) & _U32
+
+
+class _Xxh32:
+    """Streaming xxHash32 (seed 0), as used by the LZ4 content checksum."""
+
+    def __init__(self) -> None:
+        self._acc = [
+            (_XXH_P1 + _XXH_P2) & _U32,
+            _XXH_P2,
+            0,
+            (-_XXH_P1) & _U32,
+        ]
+        self._tail = b""
+        self._total = 0
+
+    def update(self, data: bytes) -> None:
+        """Add ``data`` to the hash."""
+        self._total += len(data)
+        data = self._tail + data if self._tail else data
+        whole = len(data) - len(data) % 16
+        v1, v2, v3, v4 = self._acc
+        p1, p2 = _XXH_P1, _XXH_P2
+        for a, b, c, d in _XXH_STRIPE.iter_unpack(memoryview(data)[:whole]):
+            v1 = (v1 + a * p2) & _U32
+            v1 = (((v1 << 13) | (v1 >> 19)) * p1) & _U32
+            v2 = (v2 + b * p2) & _U32
+            v2 = (((v2 << 13) | (v2 >> 19)) * p1) & _U32
+            v3 = (v3 + c * p2) & _U32
+            v3 = (((v3 << 13) | (v3 >> 19)) * p1) & _U32
+            v4 = (v4 + d * p2) & _U32
+            v4 = (((v4 << 13) | (v4 >> 19)) * p1) & _U32
+        self._acc = [v1, v2, v3, v4]
+        self._tail = bytes(data[whole:])
+
+    def digest(self) -> int:
+        """Return the 32-bit hash of the data added so far."""
+        v1, v2, v3, v4 = self._acc
+        if self._total >= 16:
+            value = _rotl32(v1, 1) + _rotl32(v2, 7) + _rotl32(v3, 12)
+            value += _rotl32(v4, 18)
+        else:
+            value = _XXH_P5
+        value = (value + self._total) & _U32
+        tail = self._tail
+        pos = 0
+        while pos + 4 <= len(tail):
+            (lane,) = struct.unpack_from("<I", tail, pos)
+            value = (_rotl32((value + lane * _XXH_P3) & _U32, 17) * _XXH_P4) & _U32
+            pos += 4
+        for byte in tail[pos:]:
+            value = (_rotl32((value + byte * _XXH_P5) & _U32, 11) * _XXH_P1) & _U32
+        value ^= value >> 15
+        value = (value * _XXH_P2) & _U32
+        value ^= value >> 13
+        value = (value * _XXH_P3) & _U32
+        value ^= value >> 16
+        return value
 
 
 def _lz4_decode_block(src: bytes, history: bytes, limit: int) -> bytes:
@@ -647,6 +739,7 @@ class _StdlibReader(io.RawIOBase):
         self._raw = raw
         self._stream = stream
         self._errors = errors
+        self._owns_raw = True
 
     def readable(self) -> bool:
         """Return ``True``: the reader supports reading."""
@@ -676,8 +769,13 @@ class _StdlibReader(io.RawIOBase):
             try:
                 self._stream.close()
             finally:
-                self._raw.close()
+                if self._owns_raw:
+                    self._raw.close()
         super().close()
+
+    def _release_raw(self) -> None:
+        """Stop owning the underlying stream: ``close()`` leaves it open."""
+        self._owns_raw = False
 
 
 def _stdlib_stream(raw: BinaryIO, file_type: FileType) -> _StdlibReader:
@@ -700,7 +798,7 @@ def _stdlib_stream(raw: BinaryIO, file_type: FileType) -> _StdlibReader:
     return _StdlibReader(raw, stream, errors)
 
 
-_PURE_READERS: Final[dict[FileType, Callable[[BinaryIO], io.RawIOBase]]] = {
+_PURE_READERS: Final[dict[FileType, Callable[[BinaryIO], _DecodingReader]]] = {
     FileType.LZIP: LzipReader,
     FileType.LZ4: Lz4FrameReader,
     FileType.COMPRESS_Z: LzwReader,
@@ -714,8 +812,9 @@ _STDLIB_TYPES: Final[frozenset[FileType]] = frozenset(
 def open_decompressed(raw: BinaryIO, file_type: FileType) -> io.BufferedReader:
     """Open a decompressing reader over ``raw``.
 
-    The header is checked before returning. Closing the returned reader
-    closes ``raw``.
+    The header is checked before returning. On success the returned reader
+    owns ``raw``: closing it closes ``raw``. If this function raises, the
+    caller still owns ``raw`` and nothing has been closed.
 
     Args:
         raw: Binary stream positioned at the start of the compressed data.
@@ -730,7 +829,7 @@ def open_decompressed(raw: BinaryIO, file_type: FileType) -> io.BufferedReader:
         LookupError: If ``file_type`` is ``ZSTD`` and no zstd module is available.
         ValueError: If ``file_type`` is not a compressed-stream format.
     """
-    reader: io.RawIOBase
+    reader: _DecodingReader | _StdlibReader
     pure = _PURE_READERS.get(file_type)
     if pure is not None:
         reader = pure(raw)
@@ -739,5 +838,10 @@ def open_decompressed(raw: BinaryIO, file_type: FileType) -> io.BufferedReader:
     else:
         raise ValueError(f"{file_type.name} is not a compressed stream format")
     buffered: io.BufferedReader = io.BufferedReader(reader, _CHUNK)
-    buffered.peek(1)
+    try:
+        buffered.peek(1)
+    except BaseException:
+        reader._release_raw()
+        buffered.close()
+        raise
     return buffered
