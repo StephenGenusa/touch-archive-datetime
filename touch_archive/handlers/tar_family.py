@@ -1,1 +1,247 @@
-"""TAR-family and stream compressor handlers (populated by a later task)."""
+"""TAR handler and the dispatcher for compressed-stream wrappers."""
+
+from __future__ import annotations
+
+import logging
+import re
+import struct
+import tarfile
+import zlib
+from itertools import islice
+from typing import BinaryIO, ClassVar, Final
+
+from dateutil import parser as dateutil_parser
+
+import touch_archive.models as models
+from touch_archive.errors import CorruptArchiveError
+from touch_archive.handlers.base import (
+    REGISTRY,
+    ArchiveHandler,
+    HandlerRegistry,
+    StreamHandler,
+)
+from touch_archive.models import MAX_ARCHIVE_ENTRIES, ArchiveSource, FileType
+from touch_archive.streams import open_decompressed
+from touch_archive.timestamps import datetime_to_timestamp, newest_valid
+
+logger: Final[logging.Logger] = logging.getLogger("touch_archive")
+
+_BLOCK: Final[int] = 512
+_CHECKSUM_FIELD: Final[slice] = slice(148, 156)
+_GEM_METADATA: Final[str] = "metadata.gz"
+_GEM_DATE: Final[re.Pattern[bytes]] = re.compile(rb"date:(.{0,50}?)\r?\n")
+_GZIP_MAGIC: Final[bytes] = b"\x1f\x8b"
+_PURE_PYTHON_TYPES: Final[frozenset[FileType]] = frozenset(
+    {FileType.LZ4, FileType.LZIP, FileType.COMPRESS_Z}
+)
+
+
+def _header_checksum_matches(head: bytes) -> bool:
+    """Return whether a 512-byte block carries a valid TAR header checksum.
+
+    Args:
+        head: At least 512 bytes of data.
+    """
+    if len(head) < _BLOCK:
+        return False
+    stored = head[_CHECKSUM_FIELD].strip(b"\0 ")
+    try:
+        expected = int(stored, 8)
+    except ValueError:
+        return False
+    block = head[:_BLOCK]
+    blank = block[:148] + b" " * 8 + block[156:]
+    unsigned = sum(blank)
+    signed = sum(b - 256 if b > 127 else b for b in blank)
+    return expected in (unsigned, signed)
+
+
+def _gem_date(compressed: bytes) -> float | None:
+    """Return the ``date:`` field of a gem's gzipped ``metadata``.
+
+    Args:
+        compressed: The ``metadata.gz`` member bytes.
+
+    Returns:
+        POSIX seconds, or ``None`` if absent or unreadable.
+    """
+    decoder = zlib.decompressobj(wbits=31)
+    try:
+        metadata = decoder.decompress(compressed, models.MAX_HEADER_ALLOC_BYTES)
+    except zlib.error as exc:
+        logger.debug("bad gem metadata.gz: %s", exc)
+        return None
+    match = _GEM_DATE.search(metadata)
+    if match is None:
+        return None
+    text = match.group(1).decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    try:
+        return datetime_to_timestamp(dateutil_parser.parse(text))
+    except (ValueError, OverflowError):
+        return None
+
+
+@REGISTRY.register
+class TarHandler(StreamHandler):
+    """Handler for TAR archives, plain or read from a decompressed stream.
+
+    The archive is read in pure streaming mode (no seeks). When no member has
+    a usable mtime, a Ruby gem's ``metadata.gz`` date is used.
+    """
+
+    file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.TAR})
+
+    def matches_stream(self, head: bytes) -> bool:
+        """Return whether ``head`` is a TAR header block.
+
+        Args:
+            head: The first 512 bytes of the stream.
+        """
+        if head[257:262] == b"ustar":
+            return True
+        return _header_checksum_matches(head)
+
+    def newest_timestamp(self, source: ArchiveSource) -> float | None:
+        """Return the newest member mtime.
+
+        Args:
+            source: The detected archive.
+
+        Returns:
+            POSIX seconds, or ``None`` if none is available.
+
+        Raises:
+            CorruptArchiveError: If the TAR structure is bad.
+            OSError: If the file cannot be read.
+        """
+        with source.path.open("rb") as stream:
+            return self.newest_from_stream(stream)
+
+    def newest_from_stream(self, stream: BinaryIO) -> float | None:
+        """Return the newest member mtime of a TAR read from ``stream``.
+
+        Args:
+            stream: Binary stream positioned at the start of the TAR.
+
+        Returns:
+            POSIX seconds, or ``None`` if none is available.
+
+        Raises:
+            CorruptArchiveError: If the TAR structure is bad or truncated.
+        """
+        mtimes: list[float] = []
+        gem_meta: bytes | None = None
+        try:
+            with tarfile.open(fileobj=stream, mode="r|") as archive:
+                for member in islice(archive, MAX_ARCHIVE_ENTRIES):
+                    mtimes.append(float(member.mtime))
+                    if (
+                        member.name == _GEM_METADATA
+                        and member.isfile()
+                        and gem_meta is None
+                        and member.size <= models.MAX_HEADER_ALLOC_BYTES
+                    ):
+                        extracted = archive.extractfile(member)
+                        if extracted is not None:
+                            gem_meta = extracted.read()
+        except (tarfile.TarError, EOFError, ValueError, OverflowError) as exc:
+            raise CorruptArchiveError(f"bad TAR stream: {exc}") from exc
+        newest = newest_valid(mtimes)
+        if newest is None and gem_meta is not None:
+            return newest_valid([_gem_date(gem_meta)])
+        return newest
+
+
+@REGISTRY.register
+class CompressedStreamHandler(ArchiveHandler):
+    """Handler for compressed wrappers around TAR, CPIO, WARC and other data.
+
+    It decompresses in a streaming fashion, peeks the first 512 bytes and hands
+    the stream to the registered stream handler that recognises it. A gzip file
+    with no recognised content yields the gzip header MTIME.
+
+    Attributes:
+        registry: Registry used to find the inner handler; the global one when
+            ``None`` was given.
+    """
+
+    file_types: ClassVar[frozenset[FileType]] = frozenset(
+        {
+            FileType.GZIP,
+            FileType.BZIP2,
+            FileType.XZ,
+            FileType.ZSTD,
+            FileType.LZMA,
+            FileType.LZIP,
+            FileType.LZ4,
+            FileType.COMPRESS_Z,
+        }
+    )
+
+    def __init__(self, registry: HandlerRegistry | None = None) -> None:
+        """Create the handler.
+
+        Args:
+            registry: Registry of stream handlers; defaults to ``REGISTRY``.
+        """
+        self._registry = registry
+
+    @property
+    def registry(self) -> HandlerRegistry:
+        """The registry searched for inner stream handlers."""
+        return self._registry if self._registry is not None else REGISTRY
+
+    def newest_timestamp(self, source: ArchiveSource) -> float | None:
+        """Return the newest timestamp of the data inside the stream.
+
+        Args:
+            source: The detected compressed file.
+
+        Returns:
+            POSIX seconds, or ``None`` if none is available.
+
+        Raises:
+            CorruptArchiveError: If the compressed or inner data is corrupt.
+            OSError: If the file cannot be read.
+        """
+        if (
+            source.file_type in _PURE_PYTHON_TYPES
+            and source.size > models.MAX_PURE_PYTHON_STREAM_BYTES
+        ):
+            logger.debug("Skipping oversized %s: %s", source.ext, source.path)
+            return None
+        with source.path.open("rb") as raw:
+            try:
+                stream = open_decompressed(raw, source.file_type)
+            except LookupError:
+                logger.debug("zstd unavailable, skipping %s", source.path)
+                return None
+            with stream:
+                head = stream.peek(_BLOCK)[:_BLOCK]
+                if not head:
+                    return None
+                handler = self.registry.find_stream_handler(head)
+                if handler is not None:
+                    return handler.newest_from_stream(stream)
+        if source.file_type is FileType.GZIP:
+            return self._gzip_header_time(source)
+        return None
+
+    @staticmethod
+    def _gzip_header_time(source: ArchiveSource) -> float | None:
+        """Return the gzip header MTIME field.
+
+        Args:
+            source: The gzip file.
+
+        Returns:
+            POSIX seconds, or ``None`` if zero or invalid.
+        """
+        with source.path.open("rb") as handle:
+            header = handle.read(10)
+        if len(header) < 8 or header[:2] != _GZIP_MAGIC:
+            return None
+        (mtime,) = struct.unpack("<I", header[4:8])
+        return newest_valid([float(mtime)])
