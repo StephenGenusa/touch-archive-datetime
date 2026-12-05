@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import bz2
+import errno
 import gzip
 import importlib
 import io
 import lzma
 import tarfile
+import tracemalloc
 from pathlib import Path
 from typing import BinaryIO, ClassVar
 
@@ -356,3 +358,153 @@ def test_robust_plain_tar(tmp_path: Path, tar_handler: TarHandler) -> None:
 def test_robust_tar_gz(tmp_path: Path, comp_handler: CompressedStreamHandler) -> None:
     data = gzip.compress(canonical_tar())
     assert_robust(comp_handler, FileType.GZIP, data, tmp_path, name="r.tar.gz")
+
+
+def build_tar_fmt(fmt: int, members: list[tuple[str, float]]) -> bytes:
+    """Build a TAR in ``fmt`` with ``(name, mtime)`` members."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=fmt) as archive:
+        for name, mtime in members:
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            info.mtime = mtime
+            archive.addfile(info, io.BytesIO(b"x"))
+    return buffer.getvalue()
+
+
+LONG_NAME = "d/" + "n" * 150
+
+
+def test_pax_long_name_and_fractional_mtime(
+    tmp_path: Path, tar_handler: TarHandler
+) -> None:
+    data = build_tar_fmt(
+        tarfile.PAX_FORMAT,
+        [(LONG_NAME + "1", OLD_TS + 0.5), (LONG_NAME + "2", NEW_TS + 0.25)],
+    )
+    path = write_file(tmp_path, "p.tar", data)
+    result = tar_handler.newest_timestamp(make_source(path, FileType.TAR))
+    assert result == NEW_TS + 0.25
+
+
+def test_gnu_long_name(tmp_path: Path, tar_handler: TarHandler) -> None:
+    data = build_tar_fmt(
+        tarfile.GNU_FORMAT, [(LONG_NAME + "1", OLD_TS), (LONG_NAME + "2", NEW_TS)]
+    )
+    path = write_file(tmp_path, "g.tar", data)
+    assert tar_handler.newest_timestamp(make_source(path, FileType.TAR)) == NEW_TS
+
+
+def test_gem_dot_slash_metadata(tmp_path: Path, tar_handler: TarHandler) -> None:
+    meta = gzip.compress(b"date: 2015-06-07\n")
+    path = write_file(tmp_path, "x.gem", build_tar([("./metadata.gz", meta, 0)]))
+    result = tar_handler.newest_timestamp(make_source(path, FileType.TAR))
+    assert result is not None
+    assert abs(result - 1433635200) < 86400
+
+
+@pytest.mark.parametrize("typeflag", [b"x", b"L", b"K"])
+def test_huge_header_payload_rejected(
+    tmp_path: Path, tar_handler: TarHandler, typeflag: bytes
+) -> None:
+    info = tarfile.TarInfo("hdr")
+    info.type = typeflag
+    info.size = 2**40
+    block = info.tobuf(tarfile.GNU_FORMAT)
+    path = write_file(tmp_path, "h.tar", block + b"\0" * 1024)
+    tracemalloc.start()
+    try:
+        with pytest.raises(CorruptArchiveError):
+            tar_handler.newest_timestamp(make_source(path, FileType.TAR))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 80 * 1024 * 1024
+
+
+def test_gzip_crc_trailer_checked(
+    tmp_path: Path, comp_handler: CompressedStreamHandler
+) -> None:
+    data = bytearray(gzip.compress(canonical_tar()))
+    data[-8] ^= 0xFF
+    path = write_file(tmp_path, "c.tar.gz", bytes(data))
+    with pytest.raises(CorruptArchiveError):
+        run(comp_handler, path, FileType.GZIP)
+
+
+def test_tar_gz_with_padding_still_works(
+    tmp_path: Path, comp_handler: CompressedStreamHandler
+) -> None:
+    path = write_file(
+        tmp_path, "p.tar.gz", gzip.compress(canonical_tar() + b"\0" * 20480)
+    )
+    assert run(comp_handler, path, FileType.GZIP) == NEW_TS
+
+
+class TrickleRaw(io.RawIOBase):
+    """Raw stream returning one byte per read, optionally failing at the end."""
+
+    def __init__(self, data: bytes, *, fail: bool = False) -> None:
+        super().__init__()
+        self._data = data
+        self._pos = 0
+        self._fail = fail
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: object) -> int:
+        view = memoryview(buffer).cast("B")  # type: ignore[call-overload]
+        if self._pos >= len(self._data):
+            if self._fail:
+                raise OSError(errno.EIO, "simulated I/O error")
+            return 0
+        view[0] = self._data[self._pos]
+        self._pos += 1
+        return 1
+
+
+def test_one_byte_reads_still_recognise_tar(
+    tmp_path: Path,
+    comp_handler: CompressedStreamHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import touch_archive.handlers.tar_family as module
+
+    def trickle(raw: object, file_type: FileType) -> io.BufferedReader:
+        return io.BufferedReader(TrickleRaw(canonical_tar()), buffer_size=1)
+
+    monkeypatch.setattr(module, "open_decompressed", trickle)
+    path = write_file(tmp_path, "t.gz", gzip.compress(b"x"))
+    assert run(comp_handler, path, FileType.GZIP) == NEW_TS
+
+
+def test_raw_oserror_propagates_through_handler(
+    tmp_path: Path,
+    comp_handler: CompressedStreamHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import touch_archive.handlers.tar_family as module
+    from touch_archive.streams import open_decompressed as real_open
+
+    data = gzip.compress(canonical_tar())
+
+    class FailingFile(TrickleRaw):
+        def readinto(self, buffer: object) -> int:
+            view = memoryview(buffer).cast("B")  # type: ignore[call-overload]
+            if self._pos >= 30:
+                raise OSError(errno.EIO, "simulated I/O error")
+            count = min(len(view), 30 - self._pos)
+            view[:count] = self._data[self._pos : self._pos + count]
+            self._pos += count
+            return count
+
+    def failing(raw: object, file_type: FileType) -> io.BufferedReader:
+        return real_open(FailingFile(data), file_type)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(module, "open_decompressed", failing)
+    path = write_file(tmp_path, "t.tar.gz", data)
+    with pytest.raises(OSError) as info:
+        run(comp_handler, path, FileType.GZIP)
+    assert info.value.errno == errno.EIO
+    assert not isinstance(info.value, CorruptArchiveError)

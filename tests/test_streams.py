@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import bz2
+import errno
 import gc
 import gzip
 import hashlib
+import importlib
 import io
 import lzma
 import random
@@ -622,3 +624,67 @@ def test_open_decompressed_leaves_raw_open_on_error(file_type: FileType) -> None
     assert not raw.closed
     raw.seek(0)
     assert raw.read(1) == b"\x00"
+
+
+class FailingRaw(io.RawIOBase):
+    """Raw stream that raises ``OSError(EIO)`` after ``limit`` bytes."""
+
+    def __init__(self, data: bytes, limit: int) -> None:
+        super().__init__()
+        self._data = data
+        self._limit = limit
+        self._pos = 0
+
+    def readable(self) -> bool:
+        """Return ``True``."""
+        return True
+
+    def readinto(self, buffer: object) -> int:
+        """Serve data until the limit, then fail."""
+        view = memoryview(buffer).cast("B")  # type: ignore[call-overload]
+        if self._pos >= self._limit:
+            raise OSError(errno.EIO, "simulated I/O error")
+        count = min(len(view), self._limit - self._pos, len(self._data) - self._pos)
+        view[:count] = self._data[self._pos : self._pos + count]
+        self._pos += count
+        return count
+
+
+def _zstd_bytes(data: bytes) -> bytes:
+    for name in ("compression.zstd", "backports.zstd"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        compressed: bytes = module.compress(data)
+        return compressed
+    pytest.skip("zstd unavailable")
+
+
+def _io_error_cases() -> list[tuple[FileType, bytes]]:
+    payload = make_payload()
+    return [
+        (FileType.GZIP, gzip.compress(payload)),
+        (FileType.BZIP2, bz2.compress(payload)),
+        (FileType.XZ, lzma.compress(payload)),
+        (FileType.LZMA, lzma.compress(payload, format=lzma.FORMAT_ALONE)),
+        (FileType.ZSTD, b""),
+        (FileType.LZIP, data_path("hello.lz").read_bytes()),
+        (FileType.LZ4, data_path("hello.lz4").read_bytes()),
+        (FileType.COMPRESS_Z, data_path("hello.Z").read_bytes()),
+    ]
+
+
+@pytest.mark.parametrize("limit", [0, 3, 40, 3000])
+@pytest.mark.parametrize(
+    ("file_type", "data"), _io_error_cases(), ids=lambda v: getattr(v, "name", "")
+)
+def test_raw_oserror_propagates(file_type: FileType, data: bytes, limit: int) -> None:
+    if file_type is FileType.ZSTD:
+        data = _zstd_bytes(make_payload())
+    raw = FailingRaw(data, limit)
+    with pytest.raises(OSError) as info:
+        stream = open_decompressed(raw, file_type)  # type: ignore[arg-type]
+        read_all(stream)
+    assert info.value.errno == errno.EIO
+    assert not isinstance(info.value, CorruptArchiveError)

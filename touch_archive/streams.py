@@ -24,7 +24,7 @@ import zlib
 from abc import abstractmethod
 from collections.abc import Buffer, Callable
 from types import ModuleType
-from typing import BinaryIO, Final
+from typing import BinaryIO, Final, cast
 
 from touch_archive.errors import CorruptArchiveError
 from touch_archive.models import FileType
@@ -722,6 +722,48 @@ _STDLIB_ERRORS: Final[tuple[type[Exception], ...]] = (
 )
 
 
+class _RawReadError(Exception):
+    """Marker carrying an ``OSError`` raised by the underlying raw stream.
+
+    It is deliberately not an ``OSError`` so the decompressor-error handling
+    cannot mistake a failing file for corrupt data.
+
+    Attributes:
+        original: The ``OSError`` raised by the raw stream.
+    """
+
+    def __init__(self, original: OSError) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
+class _GuardedRaw:
+    """Wrap a raw stream so its ``OSError`` becomes ``_RawReadError``.
+
+    Everything except ``read``/``readinto`` is delegated unchanged.
+    """
+
+    def __init__(self, raw: BinaryIO) -> None:
+        self._raw = raw
+
+    def read(self, size: int = -1) -> bytes:
+        """Read from the raw stream, marking I/O errors."""
+        try:
+            return self._raw.read(size)
+        except OSError as exc:
+            raise _RawReadError(exc) from None
+
+    def readinto(self, buffer: Buffer) -> int:
+        """Read into ``buffer``, marking I/O errors."""
+        try:
+            return self._raw.readinto(buffer)  # type: ignore[attr-defined,no-any-return]
+        except OSError as exc:
+            raise _RawReadError(exc) from None
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._raw, name)
+
+
 class _StdlibReader(io.RawIOBase):
     """Raw adapter over a stdlib decompressor file object.
 
@@ -760,6 +802,8 @@ class _StdlibReader(io.RawIOBase):
         view = memoryview(buffer).cast("B")
         try:
             return self._stream.readinto(view)
+        except _RawReadError as exc:
+            raise exc.original from None
         except self._errors as exc:
             raise CorruptArchiveError(f"bad compressed stream: {exc}") from exc
 
@@ -780,20 +824,21 @@ class _StdlibReader(io.RawIOBase):
 
 def _stdlib_stream(raw: BinaryIO, file_type: FileType) -> _StdlibReader:
     errors = _STDLIB_ERRORS
+    guarded = cast(BinaryIO, _GuardedRaw(raw))
     stream: io.BufferedIOBase
     if file_type is FileType.GZIP:
-        stream = gzip.GzipFile(fileobj=raw, mode="rb")
+        stream = gzip.GzipFile(fileobj=guarded, mode="rb")
     elif file_type is FileType.BZIP2:
-        stream = bz2.BZ2File(raw, mode="rb")
+        stream = bz2.BZ2File(guarded, mode="rb")
     elif file_type is FileType.XZ:
-        stream = lzma.LZMAFile(raw, mode="rb", format=lzma.FORMAT_XZ)  # noqa: SIM115
+        stream = lzma.LZMAFile(guarded, mode="rb", format=lzma.FORMAT_XZ)  # noqa: SIM115
     elif file_type is FileType.LZMA:
-        stream = lzma.LZMAFile(raw, mode="rb", format=lzma.FORMAT_ALONE)  # noqa: SIM115
+        stream = lzma.LZMAFile(guarded, mode="rb", format=lzma.FORMAT_ALONE)  # noqa: SIM115
     else:
         module = _zstd_module()
         if module is None:
             raise LookupError("zstd needs compression.zstd or backports.zstd")
-        stream = module.ZstdFile(raw, mode="rb")
+        stream = module.ZstdFile(guarded, mode="rb")
         errors = (*errors, module.ZstdError)
     return _StdlibReader(raw, stream, errors)
 

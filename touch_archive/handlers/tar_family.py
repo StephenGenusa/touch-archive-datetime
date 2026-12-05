@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
 import struct
 import tarfile
 import zlib
+from collections.abc import Buffer
 from itertools import islice
-from typing import BinaryIO, ClassVar, Final
+from typing import BinaryIO, ClassVar, Final, cast
 
 from dateutil import parser as dateutil_parser
 
@@ -31,9 +33,88 @@ _CHECKSUM_FIELD: Final[slice] = slice(148, 156)
 _GEM_METADATA: Final[str] = "metadata.gz"
 _GEM_DATE: Final[re.Pattern[bytes]] = re.compile(rb"date:(.{0,50}?)\r?\n")
 _GZIP_MAGIC: Final[bytes] = b"\x1f\x8b"
+_DRAIN_CHUNK: Final[int] = 64 * 1024
 _PURE_PYTHON_TYPES: Final[frozenset[FileType]] = frozenset(
     {FileType.LZ4, FileType.LZIP, FileType.COMPRESS_Z}
 )
+
+
+class _GuardedStream:
+    """Stream wrapper that refuses header-sized reads above the allocation cap.
+
+    ``tarfile`` reads pax and GNU long-name payloads with one ``read(size)``
+    call of the declared size, so an absurd declared size would otherwise be
+    allocated. Member data is skipped in chunks of at most 10 KiB, so only
+    header payloads can exceed the cap.
+    """
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+
+    def read(self, size: int = -1) -> bytes:
+        """Read ``size`` bytes.
+
+        Raises:
+            CorruptArchiveError: If ``size`` exceeds ``MAX_HEADER_ALLOC_BYTES``.
+        """
+        if size > models.MAX_HEADER_ALLOC_BYTES:
+            raise CorruptArchiveError(f"TAR header payload of {size} bytes")
+        return self._stream.read(size)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+class _GuardedTarFile(tarfile.TarFile):
+    """``TarFile`` whose stream is wrapped in ``_GuardedStream``."""
+
+    def __init__(
+        self, name: object = None, mode: str = "r", fileobj: object = None, **kw: object
+    ) -> None:
+        if fileobj is not None:
+            fileobj = _GuardedStream(cast(BinaryIO, fileobj))
+        super().__init__(name, mode, fileobj, **kw)  # type: ignore[arg-type]
+
+
+class _PrefixedStream(io.RawIOBase):
+    """Replay ``head`` and then continue with ``stream``."""
+
+    def __init__(self, head: bytes, stream: BinaryIO) -> None:
+        super().__init__()
+        self._head = head
+        self._off = 0
+        self._stream = stream
+
+    def readable(self) -> bool:
+        """Return ``True``."""
+        return True
+
+    def readinto(self, buffer: Buffer) -> int:
+        """Fill ``buffer`` from the head, then from the stream."""
+        view = memoryview(buffer).cast("B")
+        if self._off < len(self._head):
+            count = min(len(view), len(self._head) - self._off)
+            view[:count] = self._head[self._off : self._off + count]
+            self._off += count
+            return count
+        data = self._stream.read(len(view))
+        view[: len(data)] = data
+        return len(data)
+
+
+def _read_head(stream: BinaryIO) -> bytes:
+    """Read up to 512 bytes, looping over short reads.
+
+    Args:
+        stream: Decompressed stream.
+    """
+    head = b""
+    while len(head) < _BLOCK:
+        chunk = stream.read(_BLOCK - len(head))
+        if not chunk:
+            break
+        head += chunk
+    return head
 
 
 def _header_checksum_matches(head: bytes) -> bool:
@@ -134,11 +215,11 @@ class TarHandler(StreamHandler):
         mtimes: list[float] = []
         gem_meta: bytes | None = None
         try:
-            with tarfile.open(fileobj=stream, mode="r|") as archive:
+            with _GuardedTarFile.open(fileobj=stream, mode="r|") as archive:
                 for member in islice(archive, MAX_ARCHIVE_ENTRIES):
                     mtimes.append(float(member.mtime))
                     if (
-                        member.name == _GEM_METADATA
+                        member.name.removeprefix("./") == _GEM_METADATA
                         and member.isfile()
                         and gem_meta is None
                         and member.size <= models.MAX_HEADER_ALLOC_BYTES
@@ -146,6 +227,8 @@ class TarHandler(StreamHandler):
                         extracted = archive.extractfile(member)
                         if extracted is not None:
                             gem_meta = extracted.read()
+                while stream.read(_DRAIN_CHUNK):
+                    pass
         except (tarfile.TarError, EOFError, ValueError, OverflowError) as exc:
             raise CorruptArchiveError(f"bad TAR stream: {exc}") from exc
         newest = newest_valid(mtimes)
@@ -219,12 +302,13 @@ class CompressedStreamHandler(ArchiveHandler):
                 logger.debug("zstd unavailable, skipping %s", source.path)
                 return None
             with stream:
-                head = stream.peek(_BLOCK)[:_BLOCK]
+                head = _read_head(stream)
                 if not head:
                     return None
                 handler = self.registry.find_stream_handler(head)
                 if handler is not None:
-                    return handler.newest_from_stream(stream)
+                    replay = io.BufferedReader(_PrefixedStream(head, stream))
+                    return handler.newest_from_stream(replay)
         if source.file_type is FileType.GZIP:
             return self._gzip_header_time(source)
         return None
