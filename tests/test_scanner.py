@@ -352,17 +352,55 @@ _SYMLINKS = pytest.mark.skipif(
 
 
 @_SYMLINKS
-def test_symlink_to_file_is_processed(tmp_path: Path) -> None:
-    real_dir = tmp_path / "real"
-    real_dir.mkdir()
-    real = _mk(real_dir / "a.zip")
+@pytest.mark.parametrize("recursive", [True, False])
+def test_symlink_to_file_never_followed(tmp_path: Path, recursive: bool) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = _mk(outside / "a.zip")
     scan_dir = tmp_path / "scan"
     scan_dir.mkdir()
     (scan_dir / "link.zip").symlink_to(real)
     mapping: dict[str, FileType | None] = {"link.zip": FileType.ZIP}
-    stats = _scanner(OkHandler, mapping).scan(scan_dir)
-    assert stats.processed == 1
-    assert real.stat().st_mtime == OLD
+    config = TouchConfig(recursive=recursive)
+    stats = _scanner(OkHandler, mapping, config).scan(scan_dir)
+    assert stats.touched == 0
+    assert stats.processed == 0
+    assert stats.invalid_files == []
+    assert real.stat().st_mtime == OLD + 10_000
+
+
+@_SYMLINKS
+def test_symlink_to_empty_zip_not_deleted(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = _mk(outside / "a.zip", b"")
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    link = scan_dir / "link.zip"
+    link.symlink_to(real)
+    config = TouchConfig(delete_empty_files=True)
+    _scanner(OkHandler, {}, config).scan(scan_dir)
+    assert link.is_symlink()
+    assert real.exists()
+
+
+@_SYMLINKS
+def test_symlink_scan_target_ignored(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    real = _mk(tmp_path / "a.zip")
+    link = tmp_path / "link.zip"
+    link.symlink_to(real)
+    real_dir = tmp_path / "d"
+    real_dir.mkdir()
+    dir_link = tmp_path / "dlink"
+    dir_link.symlink_to(real_dir, target_is_directory=True)
+    scanner = _scanner(OkHandler, {"link.zip": FileType.ZIP, "a.zip": FileType.ZIP})
+    with caplog.at_level(logging.WARNING):
+        assert scanner.scan(link).processed == 0
+        assert scanner.scan(dir_link).processed == 0
+    assert caplog.text.count("symlink") >= 2
+    assert real.stat().st_mtime == OLD + 10_000
 
 
 @_SYMLINKS

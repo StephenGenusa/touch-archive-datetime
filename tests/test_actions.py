@@ -208,3 +208,16 @@ def test_query_yes_no_eof(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", eof)
     assert query_yes_no("ok?", default="yes") is True
     assert query_yes_no("ok?", default=None) is False
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "symlink") or os.utime not in os.supports_follow_symlinks,
+    reason="needs symlink-aware utime",
+)
+def test_touch_does_not_follow_symlink(tmp_path: Path) -> None:
+    real = _file(tmp_path, "real.zip", mtime=OLD + 1000)
+    link = tmp_path / "link.zip"
+    link.symlink_to(real)
+    stats = TouchStats()
+    FileToucher(TouchConfig(), stats).touch(link, OLD)
+    assert real.stat().st_mtime == OLD + 1000

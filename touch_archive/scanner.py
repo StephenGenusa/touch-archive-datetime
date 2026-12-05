@@ -37,7 +37,11 @@ class Detector(Protocol):
 
 
 class Scanner:
-    """Walks a file or directory tree and touches files to their internal date."""
+    """Walks a file or directory tree and touches files to their internal date.
+
+    Symlinks are never followed: linked files and directories inside the tree
+    are skipped, and a symlink given as the scan target is not scanned.
+    """
 
     def __init__(
         self,
@@ -67,6 +71,9 @@ class Scanner:
             Statistics for the run.
         """
         stats = TouchStats()
+        if target.is_symlink():
+            logger.warning("Not scanning symlink %s", target)
+            return stats
         if target.is_file():
             self._safe_process(target, stats)
         elif self._config.recursive:
@@ -89,6 +96,9 @@ class Scanner:
     def _safe_process(self, path: Path, stats: TouchStats) -> None:
         """Process one entry, skipping non-files and logging failures."""
         try:
+            if path.is_symlink():
+                logger.debug("Skipping symlink %s", path)
+                return
             if not path.is_file():
                 return
             self.process_file(path, stats)

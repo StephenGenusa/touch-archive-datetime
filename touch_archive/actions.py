@@ -104,7 +104,10 @@ class FileToucher:
             self._stats.touched += 1
             return True
         try:
-            os.utime(path, (timestamp, timestamp))
+            if os.utime in os.supports_follow_symlinks:
+                os.utime(path, (timestamp, timestamp), follow_symlinks=False)
+            else:
+                os.utime(path, (timestamp, timestamp))
         except OSError as exc:
             logger.warning("  Failed to touch %s: %s", path, exc)
             return False
