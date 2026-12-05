@@ -177,3 +177,115 @@ and `new.txt` (`2015-06-07T08:09:10Z`, 1433664550), set with `touch -d` under
 - Licence: BSD 2-clause (libarchive).
 - Oracle: `7z l -slt` shows an empty `Modified` for the file.
 - Expected: no timestamp (`None`).
+
+## lha_header0.lzh, lha_header1.lzh, lha_header2.lzh, lha_header3.lzh
+
+- Origin: libarchive test suite,
+  `https://raw.githubusercontent.com/libarchive/libarchive/master/libarchive/test/test_read_format_lha_header{0,1,2,3}.lzh.uu`,
+  uudecoded. Made by LHa for UNIX (levels 0-2) and on Windows (level 3); see
+  `test_read_format_lha.c` for the generating script.
+- Licence: BSD 2-clause (libarchive, Copyright (c) 2008, 2010 Michihiro NAKAJIMA).
+- Oracle: libarchive's `test_read_format_lha.c` asserts mtime 86401 for the
+  directories and files and 172802 for the symlinks (levels 0-2 only; the
+  level-3 archive has no symlinks). `TZ=UTC 7z l -slt` agrees for levels 1 and 2
+  (`1970-01-02 00:00:01`, `1970-01-03 00:00:02`); for level 0 7-Zip shows the
+  DOS field (2098-01-02 09:00:00) because it ignores the 12-byte `U` (LHa for
+  UNIX) extension that holds the Unix mtime; 7-Zip cannot open level 3.
+- Expected: per-entry times {86401, 172802} ({86401} for level 3); newest valid
+  timestamp `None` (both are before `MIN_VALID_TIMESTAMP`).
+
+## fruits_lvl0.lzh, fruits_lvl1.lzh, fruits_lvl2.lzh
+
+- Origin: unblob integration tests (Git LFS),
+  `https://media.githubusercontent.com/media/onekey-sec/unblob/main/tests/integration/compression/lzh/__input__/fruits.lvl{0,1,2}.lzh`.
+- Licence: MIT (Copyright (c) 2022 ONEKEY GmbH).
+- Oracle: `TZ=UTC 7z l -slt fruits.lvlN.lzh`.
+- Expected: levels 0 and 1 (DOS local time) newest `banana.txt`
+  2021-12-09 14:23:10 local, i.e. `datetime(2021, 12, 9, 14, 23, 10).timestamp()`;
+  level 2 (Unix UTC) newest `banana.txt` 2021-12-09 13:23:10 UTC = 1639056190.
+
+## hello.arj
+
+- Origin: `TZ=UTC arj a -y hello.arj old.txt new.txt` (ARJ32 v3.10, Linux) with
+  the canonical `old.txt`/`new.txt` members.
+- Licence: original work (project licence).
+- Oracle: `TZ=UTC arj v hello.arj` (old.txt 01-02-03 04:05:06, new.txt
+  15-06-07 08:09:10). The archive's host OS is UNIX, so ARJ stores Unix seconds;
+  `7z l -slt` misreads them as DOS dates and is not a valid oracle here.
+- Expected: 1433664550 (`new.txt`).
+
+## license_crypted.arj
+
+- Origin: unarc-rs tests,
+  `https://raw.githubusercontent.com/mkrueger/unarc-rs/main/crates/unarc-rs/tests/arj/license_crypted.arj`
+  (MS-DOS host, garbled/encrypted member).
+- Licence: Apache-2.0 (unarc-rs, Mike Krüger).
+- Oracle: `TZ=UTC 7z l -slt license_crypted.arj` and `TZ=UTC arj v
+  license_crypted.arj` agree: `LICENSE` 2025-12-16 16:18:58.
+- Expected: `datetime(2025, 12, 16, 16, 18, 58).timestamp()` (DOS local time).
+
+## license1.ace
+
+- Origin: unarc-rs tests,
+  `https://raw.githubusercontent.com/mkrueger/unarc-rs/main/crates/unarc-rs/tests/ace/license1.ace`.
+- Licence: Apache-2.0 (unarc-rs, Mike Krüger).
+- Oracle: `TZ=UTC uv run --with acefile python -c "import acefile; ..."` listing
+  `m.datetime`: `LICENSE` 2024-05-16 23:08:26 (the main header's creation time,
+  2025-12-09 17:28:20, is only a fallback).
+- Expected: `datetime(2024, 5, 16, 23, 8, 26).timestamp()` (DOS local time).
+
+## fruits.arc, fruits_old.arc
+
+- Origin: unblob integration tests (Git LFS),
+  `https://media.githubusercontent.com/media/onekey-sec/unblob/main/tests/integration/archive/arc/__input__/fruits.arc`
+  and `.../fruits.old.arc` (method 1, 25-byte headers).
+- Licence: MIT (Copyright (c) 2022 ONEKEY GmbH).
+- Oracle: no ARC reader available; manual hex dump (`xxd`) decoded against the
+  field list in unarc-rs `src/arc/local_file_header.rs`. fruits.arc:
+  `aaaaaaaa.txt` date 0x5379 time 0x7737, `apple.txt` 0x5379/0x6cef,
+  `cherry.txt` 0x5379/0x6cf3. fruits_old.arc: `apple.txt` and `cherry.txt` both
+  0x5379/0x6cef. Each skip of the compressed size lands on the next `1A` marker
+  and the archive ends with `1A 00`.
+- Expected: fruits.arc `datetime(2021, 11, 25, 14, 57, 46).timestamp()`;
+  fruits_old.arc `datetime(2021, 11, 25, 13, 39, 30).timestamp()`.
+
+## default.zoo
+
+- Origin: unarc-rs tests,
+  `https://raw.githubusercontent.com/mkrueger/unarc-rs/main/crates/unarc-rs/tests/zoo/default.zoo`.
+- Licence: Apache-2.0 (unarc-rs, Mike Krüger).
+- Oracle: no ZOO reader available; manual hex dump decoded against unarc-rs
+  `src/zoo/dirent.rs`: entry at 42 (`license`, date 0x58b0, time 0xb90d,
+  next 5395), dummy end entry at 5395 (next 0).
+- Expected: `datetime(2024, 5, 16, 23, 8, 26).timestamp()` (DOS local time).
+
+## stuffit45_mac9.sit, stuffit45_mac9_password.sit, stuffit651_mac9.sit, stuffit7_win.sit
+
+- Origin: ssokolow/stuffit-test-files,
+  `https://raw.githubusercontent.com/ssokolow/stuffit-test-files/HEAD/build/testfile.stuffit45_dlx.mac9.sit`,
+  `testfile.stuffit45_dlx.mac9.password.sit` (classic `SIT!`, StuffIt Deluxe 4.5,
+  password `password`), `testfile.stuffit651_dlx.mac9.sit` (StuffIt 5 format,
+  archive flags 0x10, first entry at 114) and `testfile.stuffit7.win.sit`
+  (StuffIt 5 format with a folder and its 0xFFFFFFFF folder-end entry).
+- Licence: CC0 1.0 (Stephan Sokolow; see the repository's LICENSE.md).
+- Oracle: no StuffIt reader available; manual hex dump decoded against the
+  field lists in XADMaster `XADStuffItParser.m` (classic) and
+  `XADStuffIt5Parser.m` (StuffIt 5), following the sibling and child links by
+  hand. Mac dates are read as UTC.
+- Expected: the three Mac archives 1675464355 (`Test Text`,
+  2023-02-03 22:45:55); stuffit7_win.sit 1631920737 (folder `sources`,
+  2021-09-17 23:18:57).
+
+## alz_dir_tree.alz, alz_enc_store.alz
+
+- Origin: alkegi/unalz tests,
+  `https://raw.githubusercontent.com/alkegi/unalz/HEAD/tests/data/dir_tree.alz`
+  and `.../enc_store.alz` (encrypted, password `test1234`). The repository does
+  not say which tool made them.
+- Licence: CC0 1.0 (stated in the repository's `tests/data/README.md`).
+- Oracle: no ALZ reader could be run; manual hex dump decoded against
+  alkegi/unalz `src/archive.rs` (`read_local_file_header`). dir_tree.alz has a
+  width-0 directory entry and four width-2 entries, all 0x5cfb0e43;
+  alz_enc_store.alz has one encrypted width-2 entry, 0x5cfb1cb8.
+- Expected: alz_dir_tree.alz `datetime(2026, 7, 27, 1, 50, 6).timestamp()`;
+  alz_enc_store.alz `datetime(2026, 7, 27, 3, 37, 48).timestamp()` (DOS local).
