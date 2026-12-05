@@ -140,7 +140,7 @@ class LzhHandler(HeaderWalkHandler):
     * Level 3: ``u16le`` at 0 is 4, total header size ``u32le`` at 24; time
       is Unix UTC.
 
-    Corrections to the spec, from the libarchive ``header0`` sample and its
+    Layout details confirmed, from the libarchive ``header0`` sample and its
     test (which asserts 86401 for every level): the level-0 ``U`` extension
     and the exact position of the level-1 chain. A level-0 header may also
     lack the CRC16 (``total == 22 + name length``; LArc ``-lzs-``/``-lz4-``/
@@ -268,7 +268,7 @@ class ArjHandler(HeaderWalkHandler):
     The main header's creation and modification times (8 and 12) are used
     only when no file header has a valid date.
 
-    Correction to the spec, from ``arj`` 3.10 and its ``hello.arj`` output:
+    Layout detail confirmed, from ``arj`` 3.10 and its ``hello.arj`` output:
     when the host OS is UNIX (2) the time is Unix seconds, not DOS. 7-Zip
     decodes these as DOS and shows wrong dates; ``arj v`` decodes them as
     Unix. NeXT (8) is treated the same by ARJ convention; this is unverified
@@ -364,7 +364,7 @@ class AceHandler(HeaderWalkHandler):
     holds its DOS creation time at +18; file headers hold the DOS time after
     the packed and original sizes, at +15 (32-bit) or +23 (64-bit).
 
-    Corrections to the spec, from ``acefile``'s parser: type 2 is a recovery
+    Layout details confirmed, from ``acefile``'s parser: type 2 is a recovery
     record, not a file; type 3 is a 64-bit file header with 8-byte sizes.
     A ``head_size`` below 3 cannot hold type and flags and is corrupt.
 
@@ -437,7 +437,7 @@ class ArcHandler(HeaderWalkHandler):
     stored) uses a 25-byte header; every other method adds the original
     size for 29 bytes. Method 0 ends the archive. Confirmed against the
     unblob ``fruits.arc``/``fruits.old.arc`` samples and the unarc-rs field
-    list; no correction to the spec.
+    list.
 
     Volume boundary: if a member's header is complete but its data runs past
     the end of the file, the walk ends normally with that member's date (the
@@ -498,7 +498,7 @@ class ZooHandler(HeaderWalkHandler):
     entry, so only its first 10 bytes are read. Deleted entries are skipped.
     A repeated offset is a cycle and is corrupt.
 
-    Corrections to the spec, from unarc-rs: the short dummy end entry and
+    Layout details confirmed, from unarc-rs: the short dummy end entry and
     the ``zoo_start + zoo_minus == 0`` consistency check. A mismatch is only
     logged at debug level, as the reference ``zoo`` tool only warns.
     """
@@ -595,9 +595,9 @@ class StuffItHandler(HeaderWalkHandler):
     as corrupt; a truncated header still is. StuffIt 5 walks offsets, so it
     has no such rule.
 
-    Corrections to the spec: the first-child offset is at 34, not 46 (46
-    holds the child count); the first entry offset is read at 94 (the spec's
-    88 holds a value equal to it in every sample seen).
+    Layout notes: the first-child offset is at 34, not 46 (46 holds the
+    child count); the first entry offset is read at 94 (offset 88 holds a
+    value equal to it in every sample seen).
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.SIT})
@@ -701,7 +701,7 @@ class AlzHandler(HeaderWalkHandler):
     bit 0 is set, and the compressed data. ``CLZ\x01``/``\x02``/``\x03``
     or ``ELZ\x01`` stops the walk.
 
-    Corrections to the spec, from alkegi/unalz ``src/archive.rs`` and the
+    Layout details confirmed, from alkegi/unalz ``src/archive.rs`` and the
     ``dir_tree.alz`` sample: a width-0 entry has no method, CRC or size
     fields at all; the encryption header comes after the name and is not
     counted in the compressed size.

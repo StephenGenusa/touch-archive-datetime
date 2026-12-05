@@ -2,7 +2,7 @@
 
 Layouts were checked against real images and independent readers
 (``isoinfo -l``, ``7z l -slt``, ``unsquashfs -s``, ``qemu-img info``).
-Corrections to the spec (``ADDITIONAL_FORMATS.md`` section 4.7):
+Points that are easy to get wrong:
 
 * UDF File Entry modification time is at offset 84 (72 is the access time);
   Extended File Entry modification time is at 92 (80 is the access time).
