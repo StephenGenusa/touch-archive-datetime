@@ -289,3 +289,79 @@ and `new.txt` (`2015-06-07T08:09:10Z`, 1433664550), set with `touch -d` under
   alz_enc_store.alz has one encrypted width-2 entry, 0x5cfb1cb8.
 - Expected: alz_dir_tree.alz `datetime(2026, 7, 27, 1, 50, 6).timestamp()`;
   alz_enc_store.alz `datetime(2026, 7, 27, 3, 37, 48).timestamp()` (DOS local).
+
+## disk_iso9660.iso
+
+- Origin: `TZ=UTC genisoimage -quiet -no-pad -o disk_iso9660.iso -V TEST src`,
+  where `src/old.txt` has mtime OLD_TS, `src/sub/new.txt` has mtime NEW_TS and
+  both directories 2010-01-01T00:00:00Z (genisoimage 1.1.11, cdrkit).
+- Licence: generated for this project.
+- Oracle: `isoinfo -l -i disk_iso9660.iso` and `TZ=UTC 7z l -slt`:
+  `OLD.TXT` 2001-02-03 04:05:06, `SUB` 2010-01-01 00:00:00,
+  `SUB/NEW.TXT` 2015-06-07 08:09:10.
+- Expected: NEW_TS (1433664550). Directory records are at sector 23 (root)
+  and 24 (`SUB`).
+
+## disk_hybrid_udf.iso.gz
+
+- Origin: `TZ=UTC genisoimage -quiet -no-pad -udf -o disk_hybrid_udf.iso -V TEST src`
+  (same tree as above), then `gzip -9 -n` (the image is 561152 bytes, mostly
+  zeros; the tests decompress it into `tmp_path`).
+- Licence: generated for this project.
+- Oracle: `TZ=UTC 7z l -slt -tudf disk_hybrid_udf.iso`: `old.txt` Modified
+  2001-02-03 04:05:06, `sub` 2010-01-01 00:00:00, `sub/new.txt`
+  2015-06-07 08:09:10. Descriptor scan: AVDP at sector 256 (VDS 32 sectors at
+  32), partition 0 starts at sector 257, FSD at block 0, root FE at block 2;
+  File Entries (tag 261) with short_ad directory data.
+- Expected: NEW_TS through the UDF walk (also with the ISO 9660 descriptors
+  blanked, which the detector then reports as UDF).
+
+## disk_squashfs.squashfs
+
+- Origin: `TZ=UTC mksquashfs src disk_squashfs.squashfs -noappend -b 4096
+  -mkfs-time 1433664550 -all-root -quiet -comp gzip` (mksquashfs 4.5).
+- Licence: generated for this project.
+- Oracle: `unsquashfs -s`: "SQUASHFS 4:0 superblock", "Creation or last
+  append time Sun Jun 7 08:09:10 2015", block size 4096, 287 bytes used.
+- Expected: NEW_TS (superblock modification_time).
+
+## disk_7z.wim
+
+- Origin: `cd src && TZ=UTC 7z a -twim ../disk_7z.wim old.txt sub` (p7zip 16.02).
+- Licence: generated for this project.
+- Oracle: `TZ=UTC 7z l -slt disk_7z.wim`: archive Created/Modified
+  2026-12-05 05:02:14 (the image time; members keep their own mtimes). XML
+  resource at 854, 690 bytes, flags 0x02, UTF-16LE with BOM; image
+  CREATIONTIME = LASTMODIFICATIONTIME = 0x01DD8475:0xCAE625D2.
+- Expected: 1796446934.11 (within 1 s of 1796446934).
+
+## disk_dynamic.vhd, disk_fixed.vhd.gz
+
+- Origin: `qemu-img create -q -f vpc disk_dynamic.vhd 1M` and
+  `qemu-img create -q -f vpc -o subformat=fixed disk_fixed.vhd 1M`
+  (qemu-img 6.2.0), the fixed image then `gzip -9 -n` (1079808 bytes raw).
+- Licence: generated for this project.
+- Oracle: `qemu-img info` (format vpc) and `TZ=UTC 7z l -slt`:
+  Created = 2026-12-05 05:02:21, Creator Application = qemu 5.3; footer u32be
+  at 24 = 0x32A6575D (VHD epoch), read with Python `struct`: 1796446941.
+  Disk type 3 (dynamic, footer copy at offset 0) and 2 (fixed).
+- Expected: 1796446941 for both.
+
+## dmg_hfsplus_zlib.dmg, dmg_fat_bzip2.dmg, dmg_fat_lzfse.dmg
+
+- Origin: node-udif test data,
+  `https://raw.githubusercontent.com/mikalv/node-udif/master/test/data/gpt.dmg`
+  (-> dmg_hfsplus_zlib.dmg, sha256 8189bea9...7e6a),
+  `.../test/data/compression-bz2.dmg` and `.../test/data/compression-lzfse.dmg`.
+- Licence: MIT (Copyright (c) 2017 Jonas Hermsmeier; LICENSE.md in the
+  repository).
+- Oracle: `TZ=UTC 7z l -slt`: gpt.dmg holds one `whole disk (Apple_HFS : 0)`
+  partition in zlib chunks; its HFS+ volume shows Modified
+  2017-04-06 11:42:31 (modifyDate) and Created 2017-04-06 12:14:26
+  (createDate, local time). The other two hold MBR + two Windows_FAT_16
+  partitions in bzip2 and LZFSE (type 0x80000007) chunks, no HFS+.
+  koly/mish layout confirmed by hand decode: XML at koly 216/224, mish data
+  offset at 24, chunk count at 200, 40-byte chunks from 204.
+- Expected: dmg_hfsplus_zlib.dmg 1491478951; the two FAT images None.
+- Note: the detector reports dmg_fat_bzip2.dmg as BZIP2, since its data fork
+  starts with `BZh`; the tests call the DMG handler directly.
