@@ -8,6 +8,7 @@ import io
 import os
 import plistlib
 import struct
+import sys
 import time
 import zlib
 from datetime import UTC, datetime
@@ -926,8 +927,15 @@ def test_dmg_robust(tmp_path: Path) -> None:
 
 # --- unreadable is not corrupt ----------------------------------------------
 
+# Evaluated at import on every platform: os.geteuid does not exist on Windows,
+# where chmod(0) does not make a file unreadable anyway.
+_NEEDS_POSIX_USER = pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
+
+@_NEEDS_POSIX_USER
 @pytest.mark.parametrize(
     ("handler", "file_type", "name"),
     [
@@ -952,7 +960,7 @@ def test_unreadable_propagates_oserror(
         path.chmod(0o600)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
+@_NEEDS_POSIX_USER
 def test_unreadable_udf_propagates_oserror(tmp_path: Path) -> None:
     """The UDF handler lets permission errors through."""
     path = write_file(tmp_path, "u.udf", gunzip_fixture("disk_hybrid_udf.iso.gz"))

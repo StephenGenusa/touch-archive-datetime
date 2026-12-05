@@ -69,7 +69,8 @@ class TouchConfig:
 
     Attributes:
         dry_run: Preview changes without modifying, renaming, or deleting files.
-        delete_empty_files: Delete 0-byte files with known archive extensions.
+        delete_empty_files: Delete 0-byte files whose extension is in
+            ``EMPTY_DELETABLE_EXTENSIONS``.
         delete_invalid_archives: Prompt to trash or delete corrupt archives.
         use_trash: Prefer moving files to the OS trash via ``send2trash``.
         rename_github_archives: Append dates to GitHub branch ZIP downloads.

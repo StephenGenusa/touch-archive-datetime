@@ -220,13 +220,20 @@ class PdfHandler(ArchiveHandler):
 
     @staticmethod
     def _xmp_time(reader: pypdf.PdfReader) -> float | None:
-        """Return the date from XMP metadata, if any."""
+        """Return the date from XMP metadata, if any.
+
+        pypdf converts XMP dates to naive datetimes in UTC, so a naive value
+        is taken as UTC rather than local time.
+        """
         xmp = reader.xmp_metadata
         if xmp is None:
             return None
         for attr in ("xmp_modify_date", "xmp_create_date", "xmp_metadata_date"):
             try:
-                ts = datetime_to_timestamp(getattr(xmp, attr, None))
+                value = getattr(xmp, attr, None)
+                if isinstance(value, datetime) and value.tzinfo is None:
+                    value = value.replace(tzinfo=UTC)
+                ts = datetime_to_timestamp(value)
             except (ValueError, TypeError):
                 ts = None
             if ts is not None:

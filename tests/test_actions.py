@@ -221,3 +221,23 @@ def test_touch_does_not_follow_symlink(tmp_path: Path) -> None:
     stats = TouchStats()
     FileToucher(TouchConfig(), stats).touch(link, OLD)
     assert real.stat().st_mtime == OLD + 1000
+
+
+def test_send2trash_import_is_static() -> None:
+    """PyInstaller only bundles modules it sees in import statements."""
+    import ast
+
+    import send2trash
+
+    import touch_archive.actions as actions
+
+    tree = ast.parse(Path(actions.__file__).read_text(encoding="utf-8"))
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    assert "send2trash" in imported
+    assert "importlib" not in imported
+    assert InvalidArchiveCleaner._load_trash() is send2trash.send2trash

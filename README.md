@@ -41,13 +41,13 @@ Version 3.0 is a rewrite as a class-based package (`touch_archive/`) with about 
 | **BZIP2 Tarballs** | `BZh[1-9]` | `.tar.bz2`, `.tbz`, `.tbz2`, `.cpio.bz2` | Newest inner member time |
 | **XZ Tarballs** | `\xfd7zXZ\x00` | `.tar.xz`, `.txz`, `.cpio.xz` | Newest inner member time |
 | **Zstandard Tarballs** | `\x28\xb5\x2f\xfd` | `.tar.zst`, `.tzst`, `.cpio.zst` | Newest inner member time (needs Python 3.14+ or `backports.zstd`) |
-| **LZMA (alone) Tarballs** | LZMA-alone header, **plus** `.tar.lzma` / `.tlz` extension | `.tar.lzma`, `.cpio.lzma` | Newest inner member time |
+| **LZMA (alone) Tarballs** | LZMA-alone header, **plus** `.tar.lzma` / `.tlz` / `.cpio.lzma` extension | `.tar.lzma`, `.cpio.lzma` | Newest inner member time |
 | **lzip Tarballs** | `LZIP\x01` | `.tar.lz`, `.tlz` | Newest inner member time (pure Python) |
 | **LZ4 Tarballs** | `\x04\x22\x4d\x18` | `.tar.lz4`, `.tlz4`, `.cpio.lz4` | Newest inner member time (pure Python) |
 | **compress (`.Z`) Tarballs** | `\x1f\x9d` | `.tar.Z`, `.taz` | Newest inner member time (pure Python) |
 | **7-Zip** | `7z\xbc\xaf\x27\x1c` | `.7z`, `.cb7` | Newest entry timestamp via `py7zr` |
 | **RAR (v4 & v5)** | `Rar!\x1a\x07\x00` / `Rar!\x1a\x07\x01\x00` | `.rar`, `.cbr` | Newest member timestamp via `rarfile` (pure-Python header parsing) |
-| **CAB** | `MSCF` | `.cab` | Newest file entry date (DOS local time) |
+| **CAB** | `MSCF` (InstallShield `ISc(` is recognised and skipped) | `.cab` | Newest file entry date (DOS local time) |
 | **ar / Debian packages** | `!<arch>\n` | `.a`, `.ar`, `.deb` | Newest member `mtime`; for `.deb`, the newest inner `data.tar*`/`control.tar*` member |
 | **RPM** | `\xed\xab\xee\xdb` | `.rpm` | Newest valid file mtime, else the package build time |
 | **cpio** | `070701`, `070702`, `070707`, binary `\xc7\x71` / `\x71\xc7` | `.cpio` | Newest entry `mtime` |
@@ -59,12 +59,12 @@ Version 3.0 is a rewrite as a class-based package (`touch_archive/`) with about 
 | **ZOO** | `\xdc\xa7\xc4\xfd` at offset `20` | `.zoo` | Newest directory entry time |
 | **StuffIt** | `SIT!`, `ST46`, `StuffIt (c)1997-`, ... | `.sit` | Newest entry modification (or creation) date |
 | **ALZip** | `ALZ\x01` | `.alz` | Newest entry time |
-| **WARC** | `WARC/` | `.warc`, `.warc.gz` | Newest `WARC-Date` |
+| **WARC** | `WARC/` (inside a compressed stream: a full `WARC/<n>.<n>` version line) | `.warc`, `.warc.gz` | Newest `WARC-Date` |
 | **ZPAQ** | `7kSt`, `zPQ` | `.zpaq` | Newest journaling transaction date |
 | **PDF** | `%PDF-` (within first 1024 bytes) | `.pdf` | `/ModDate`, `/CreationDate`, or XMP modify/create dates via `pypdf` |
 | **ISO 9660** | `CD001` at offset `0x8001` / `0x8801` / `0x9001` | `.iso` | Newest file timestamp recursively across all ISO directories (UDF structures for hybrid discs) |
 | **UDF** | `BEA01` + `NSR02`/`NSR03` volume descriptors | `.udf`, `.iso` | Newest File Entry modification time |
-| **SquashFS / AppImage** | `hsqs` / `sqsh` (version 4); ELF AppImage type 2 payload | `.squashfs`, `.sfs`, `.snap`, `.AppImage` | Superblock modification time |
+| **SquashFS / AppImage** | `hsqs` / `sqsh` and vendor magics (`shsq`, `qshs`, `hsqt`, `tqsh`, `sqlz`) with major version 1-4; ELF AppImage type 2 payload | `.squashfs`, `.sfs`, `.snap`, `.AppImage` | Superblock modification time (version 4 `hsqs`/`sqsh` only; other versions and vendor variants are recognised and skipped) |
 | **WIM / ESD / SWM** | `MSWIM\x00\x00\x00` | `.wim`, `.esd`, `.swm` | Newest image modification time from the XML table |
 | **VHD** | `conectix` footer (last 512 bytes) | `.vhd` | Footer creation time |
 | **DMG** | `koly` trailer (last 512 bytes) | `.dmg` | HFS+ volume `modifyDate` |
@@ -135,7 +135,7 @@ uv run touch-archive /path/to/archives --delete-invalid
 | `-l`, `--logging` | `False` | Enable writing log output to a file (`file_errors.txt` unless `--log-file` is set). |
 | `--log-file PATH` | `None` | Write log output to `PATH` (automatically enables file logging). |
 | `--no-recursive` | `False` | Only process files in the top-level directory. |
-| `--delete-empty` | `False` | Delete 0-byte files that have known archive extensions. |
+| `--delete-empty` | `False` | Delete 0-byte files whose extension is flaggable (see Behaviour Notes), plus `.iso` and `.dmg`. |
 | `--delete-invalid` | `False` | Prompt to trash or delete files detected as corrupt archives. |
 | `--no-trash` | `False` | Permanently delete files instead of using `send2trash` with `--delete-invalid`. |
 | `--no-rename-github` | `False` | Disable appending `_YYYY_MM_DD` to GitHub branch ZIP downloads. |
@@ -202,17 +202,23 @@ Scanner(registry=registry).scan(Path("."))
 
 `REGISTRY.register(...)` is also usable as a class decorator, but each `FileType` can only be registered once per registry, so overriding a built-in format needs a fresh `HandlerRegistry` as above. New formats need a `FileType` member and a detection rule (`touch_archive.detect.SIGNATURE_RULES`).
 
+A custom `HandlerRegistry` does not affect nested-stream dispatch: the content of a `.tar.gz`, `.cpio.xz` or `.deb` member is always matched against the global `REGISTRY`'s stream handlers. A fresh registry also has no `hachoir` fallback unless you set `registry.fallback` (for example to `touch_archive.handlers.media.HachoirExtractor()`).
+
 ---
 
 ## Behaviour Notes
 
 - **Symlinks are never followed** (changed from 2.x). Linked files and directories inside the tree are skipped, and a symlink given as the scan target is not scanned.
 - **Unreadable is not corrupt.** A file that cannot be read (permission denied, I/O error, vanished mid-scan) is logged as a warning and left alone. It is never flagged as invalid.
-- **Only unambiguous extensions can be flagged invalid.** A corrupt archive is reported (and eligible for `--delete-invalid`) only when its extension is in `FLAGGABLE_EXTENSIONS`: ZIP-family containers, tarballs, `.7z`, `.rar`, `.gz`, `.cab`, `.deb`, `.rpm`, `.cpio`, `.xar`, `.lzh`, `.lha`, `.arj`, `.ace`, `.zoo`, `.alz`, `.warc`, `.zpaq`, `.squashfs`, `.wim` and their relatives. Common ambiguous extensions are deliberately excluded because other software uses them for unrelated data: `.vhd` (VHDL source), `.pkg`, `.arc`, `.a`, `.iso`, `.dmg`, `.sit`, plus `.udf`, `.sfs`, `.snap`, `.esd` and `.ar`. A file with such an extension that is not recognised is simply left alone.
+- **Only unambiguous extensions can be flagged invalid.** A corrupt archive is reported (and eligible for `--delete-invalid`) only when its extension is in `FLAGGABLE_EXTENSIONS`: ZIP-family containers, tarballs, `.7z`, `.rar`, `.gz`, `.cab`, `.deb`, `.rpm`, `.cpio`, `.xar`, `.lzh`, `.lha`, `.arj`, `.ace`, `.zoo`, `.alz`, `.warc`, `.squashfs`, `.wim` and their relatives. Common ambiguous extensions are deliberately excluded because other software uses them for unrelated data: `.vhd` (VHDL source), `.pkg`, `.arc`, `.a`, `.iso`, `.dmg`, `.sit`, plus `.udf`, `.sfs`, `.snap`, `.esd` and `.ar`. A non-empty file with such an extension is never flagged invalid, whatever its content.
+- **`.zpaq` is never flagged.** An encrypted ZPAQ archive has no magic bytes, so an unrecognised `.zpaq` cannot be told apart from a valid encrypted one.
+- **`--delete-empty` rule.** A 0-byte file is deleted only when its extension is in `FLAGGABLE_EXTENSIONS` or is `.iso` or `.dmg` (`EMPTY_DELETABLE_EXTENSIONS`). Zero-byte `.vhd`, `.a`, `.ar`, `.pkg`, `.arc`, `.sit`, `.udf`, `.sfs`, `.snap`, `.esd` and `.zpaq` files are left alone.
+- **Valid but unsupported files are skipped, not flagged.** InstallShield cabinets (`ISc(` magic, e.g. `data1.cab`), password-protected Office files (`.docx`/`.xlsx`/`.pptx` stored as an OLE2 container, which goes to the `hachoir` fallback), SquashFS images other than version 4, CRX versions other than 2 and 3, and RPM headers or xar tables of contents larger than the 64 MiB allocation cap (when the declared size fits in the file) yield no date and are never reported corrupt.
+- **Decompression ratio limit.** Decompression of a compressed stream (gzip, bzip2, xz, lzma, zstd, lzip, LZ4, `.Z`, including `.deb` members) stops once the output passes both 1 GiB and 1000 times the compressed size. The file is then skipped with a warning (`decompression ratio limit`): it is not touched and not reported corrupt.
 - **A corrupt file with an unlisted extension is no longer flagged.** 2.x flagged any corrupt ZIP regardless of name; 3.0 flags only the extensions above.
 - **Split and truncated archives are not reported as corrupt.** In the sequential legacy formats (LZH, ARJ, ACE, ARC, classic StuffIt, ALZ) a member whose header is complete but whose data runs past the end of the file is taken as the end of a split-archive volume, so multi-volume archives and files truncated inside member data are not reported as corrupt (a truncated header still is).
 - **Pure-Python streams over 256 MiB are skipped.** The LZ4, lzip and `.Z` decoders are pure Python; a stream larger than 256 MiB is not decoded and yields no date from its contents.
-- **Zstandard** needs Python 3.14+ (`compression.zstd`) or the optional `backports.zstd` package; otherwise `.tar.zst` files are skipped.
+- **Zstandard** uses `compression.zstd` on Python 3.14+ and `backports.zstd` on older versions; `backports.zstd` is installed automatically there as a dependency of `py7zr`. If neither is importable, `.tar.zst` files are skipped.
 - **DOS-time formats** (ZIP, CAB, LZH levels 0-1, ARJ from DOS hosts, ACE, ARC, ZOO, ALZ) store local time with no zone and are interpreted in the machine's local time zone. Dates before 1980-01-01 are treated as invalid and ignored.
 
 ---
@@ -224,7 +230,9 @@ Scanner(registry=registry).scan(Path("."))
 - **RAR:** the positive path (valid member dates) has no test fixture because no RAR writer was available; it relies on `rarfile` behaving as in 2.x.
 - **WARC** dates are record creation times written by the crawler, and the WARC parser was validated on hand-written fixtures only.
 - **DMG:** only HFS+/HFSX volumes in zlib, bzip2 or raw chunks are read. APFS images and LZFSE- or LZMA-compressed DMGs return no date. HFS+/bzip2/raw and HFSX cases beyond the one real zlib sample were checked on synthetic fixtures.
-- **SquashFS:** only version 4 is read; earlier versions return no date.
+- **SquashFS:** only version 4 with the `hsqs`/`sqsh` magic is read; versions 1-3 and vendor variants (`shsq`, `qshs`, `hsqt`, `tqsh`, `sqlz`) are recognised and return no date.
+- **InstallShield cabinets** and **password-protected Office files** return no date of their own (Office files may still get one from `hachoir`).
+- **Decompression bombs:** a stream that expands past 1 GiB and 1000 times its compressed size is skipped (see Behaviour Notes), so a legitimately extreme ratio yields no date.
 - **UDF:** offset-pinning edge cases were validated on synthetic fixtures; only one real hybrid image was available. Images using features not parsed return no date or the volume recording time.
 - **StuffIt** dates are stored in the creator's local time with no zone and are read as UTC, so they can be a few hours off. StuffIt 5 and classic layouts were checked by hand-decoding public samples, not against an independent reader.
 - **ACE, ALZ, ARC, ZOO** were checked against public sample files by hand-decoding the headers; no independent reader was available for ARC, ZOO or ALZ.
@@ -246,4 +254,4 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 ## Safety Notes
 
 > [!IMPORTANT]
-> **Corrupt Archive Detection:** Some Python builds may lack optional native compression libraries (for example, `zlib`, `bz2`, or `lzma`), which can cause valid archives to appear unreadable. Always inspect the reported invalid files (or run with `--dry-run` first) before confirming deletion with `--delete-invalid`.
+> **Corrupt Archive Detection:** A file is reported invalid only when its extension is flaggable and its structure is bad, but no detector is perfect. Always inspect the reported invalid files (or run with `--dry-run` first) before confirming deletion with `--delete-invalid`, and prefer the trash (the default) over permanent deletion.

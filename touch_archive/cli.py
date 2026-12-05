@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--delete-empty",
         action="store_true",
         default=False,
-        help="Delete 0-byte files that have known archive extensions.",
+        help="Delete 0-byte files with a flaggable archive extension, .iso or .dmg.",
     )
     parser.add_argument(
         "--delete-invalid",

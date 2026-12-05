@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 import os
 import sys
@@ -240,10 +239,15 @@ class InvalidArchiveCleaner:
 
     @staticmethod
     def _load_trash() -> Callable[[str], None] | None:
-        """Return ``send2trash.send2trash`` if importable, else ``None``."""
+        """Return ``send2trash.send2trash`` if importable, else ``None``.
+
+        The import is a plain ``import`` statement, not ``importlib``, so that
+        PyInstaller sees and bundles ``send2trash``; a frozen binary without
+        it would delete permanently instead of trashing.
+        """
         try:
-            module = importlib.import_module("send2trash")
+            import send2trash
         except ImportError:
             return None
-        trash: Callable[[str], None] = module.send2trash
+        trash: Callable[[str], None] = send2trash.send2trash
         return trash

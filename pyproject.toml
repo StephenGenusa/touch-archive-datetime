@@ -54,5 +54,5 @@ strict = true
 files = ["touch_archive"]
 
 [[tool.mypy.overrides]]
-module = ["hachoir.*", "isoparser.*", "exifread.*", "rarfile.*", "backports.*", "dateutil.*"]
+module = ["hachoir.*", "isoparser.*", "exifread.*", "rarfile.*", "backports.*", "dateutil.*", "send2trash.*"]
 ignore_missing_imports = true

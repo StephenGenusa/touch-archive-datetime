@@ -552,6 +552,19 @@ def test_deb_inner_member_cannot_read_neighbours(ar: ArHandler, tmp_path: Path) 
     assert ar.newest_timestamp(make_source(path, FileType.AR)) == NEW_TS
 
 
+def test_closing_inner_window_leaves_outer_file_open(tmp_path: Path) -> None:
+    from touch_archive.handlers.packages import _Window
+    from touch_archive.streams import open_decompressed
+
+    data = gzip.compress(canonical_tar())
+    path = write_file(tmp_path, "w.gz", data)
+    with path.open("rb") as handle:
+        window = io.BufferedReader(_Window(handle, 0, len(data)))
+        open_decompressed(window, FileType.GZIP, len(data)).close()
+        assert window.closed
+        assert not handle.closed
+
+
 def test_deb_missing_zstd_skips_member(
     ar: ArHandler, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

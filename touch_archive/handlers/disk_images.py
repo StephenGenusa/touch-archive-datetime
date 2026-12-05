@@ -6,15 +6,18 @@ Corrections to the spec (``ADDITIONAL_FORMATS.md`` section 4.7):
 
 * UDF File Entry modification time is at offset 84 (72 is the access time);
   Extended File Entry modification time is at 92 (80 is the access time).
-* SquashFS is parsed for major version 4 only; other majors return ``None``.
+* SquashFS is parsed for major version 4 (``hsqs``/``sqsh``) only; other
+  majors and vendor magics are detected but return ``None``.
 * A pipable WIM (``WLPWM``) returns ``None``. The 7-Zip WIM XML resource has
   flags ``0x02`` (metadata), so only bit ``0x04`` means compressed.
 * HFS+ ``createDate`` is local time, so only ``modifyDate`` is used.
 
-These are disk images and none of their extensions is flaggable, so a valid
-image that uses a feature not parsed here returns ``None`` (or, for UDF, the
-volume recording time); ``CorruptArchiveError`` is kept for truncation and
-impossible values in the structures that are parsed.
+Of these extensions only ``.squashfs``, ``.wim`` and ``.swm`` are flaggable
+(``.iso``, ``.udf``, ``.sfs``, ``.snap``, ``.esd``, ``.vhd`` and ``.dmg`` are
+not). A valid image that uses a feature not parsed here returns ``None`` (or,
+for UDF, the volume recording time) and is never reported corrupt;
+``CorruptArchiveError`` is kept for truncation and impossible values in the
+structures that are parsed.
 """
 
 from __future__ import annotations

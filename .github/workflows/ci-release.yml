@@ -91,6 +91,7 @@ jobs:
           --collect-submodules hachoir.parser
           --collect-submodules hachoir.metadata
           --collect-submodules touch_archive
+          --hidden-import send2trash
           touch_archive/__main__.py
 
       - name: Smoke-test Linux binary and create checksum

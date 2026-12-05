@@ -103,6 +103,28 @@ def test_pdf_creation_date(tmp_path: Path) -> None:
     assert PdfHandler().newest_timestamp(make_source(path, FileType.PDF)) == NEW_TS
 
 
+_XMP = """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+   <xmp:ModifyDate>2015-06-07T08:09:10Z</xmp:ModifyDate>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"""
+
+
+def test_pdf_xmp_modify_date(tmp_path: Path) -> None:
+    """With no Info dates, the XMP ``xmp:ModifyDate`` is used."""
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.xmp_metadata = _XMP.encode()
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    path = write_file(tmp_path, "x.pdf", buffer.getvalue())
+    assert PdfHandler().newest_timestamp(make_source(path, FileType.PDF)) == NEW_TS
+
+
 def test_pdf_garbage_is_not_corrupt(tmp_path: Path) -> None:
     path = write_file(tmp_path, "a.pdf", b"%PDF-1.4\nnot really a pdf")
     assert PdfHandler().newest_timestamp(make_source(path, FileType.PDF)) is None
