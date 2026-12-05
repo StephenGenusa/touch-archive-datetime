@@ -1,3 +1,106 @@
 # Test fixture sources
 
 One section per fixture: file, origin, licence, oracle command, expected value.
+
+## Stream decoder fixtures (Task 3) — shared inputs
+
+All stream fixtures below are original work made for this project (no third-party
+content; same licence as the project). Two inputs are used:
+
+- **Payload** (106,496 bytes, SHA-256
+  `8028ccc7d77b95173e0b3a92b83c5c92e4f1304d0238802c06296063b03b8976`): the line
+  `The quick brown fox jumps over the lazy dog. 0123456789\n` repeated and cut to
+  102,400 bytes, followed by `random.Random(0).randbytes(4096)`. Rebuilt by
+  `make_payload()` in `tests/test_streams.py`.
+- **hello.tar** (10,240 bytes, SHA-256
+  `19cb581dfd2989219451ed3ecc05296ec1174b71df922558ede3982845d2967e`): GNU tar,
+  `TZ=UTC tar --format=ustar --owner=0 --group=0 --numeric-owner -cf hello.tar old.txt new.txt`
+  with `old.txt` mtime `2001-02-03T04:05:06Z` and `new.txt` mtime
+  `2015-06-07T08:09:10Z` (set with `touch -d`). Oracle: `tar tvf hello.tar` lists
+  `2001-02-03 04:05 old.txt` and `2015-06-07 08:09 new.txt`.
+
+## hello.lz
+
+- Origin: payload compressed with the `lzip` PyPI package 1.2.0 (bundles lzlib),
+  run as a temporary tool: `uv run --no-project --with lzip python -c
+  "import lzip; open('hello.lz','wb').write(lzip.compress_to_buffer(open('hello.bin','rb').read()))"`.
+  No `lzip` binary is installed; the local `7z`/`7zz` do not read lzip.
+- Licence: original work (project licence).
+- Oracle: `lzip.decompress_buffer(data)` from the same package (lzlib's decoder,
+  independent of ours).
+- Expected: SHA-256 `8028ccc7d77b95173e0b3a92b83c5c92e4f1304d0238802c06296063b03b8976`.
+
+## hello.tar.lz
+
+- Origin: `hello.tar` compressed as for `hello.lz`.
+- Licence: original work (project licence).
+- Oracle: `lzip.decompress_buffer(data)`; then `tar tvf` on the result.
+- Expected: SHA-256 `19cb581dfd2989219451ed3ecc05296ec1174b71df922558ede3982845d2967e`;
+  members `old.txt` 981173106, `new.txt` 1433664550.
+
+## hello.lz4
+
+- Origin: `lz4 -q -B4 -BD hello.bin hello.lz4` (lz4 CLI 1.9.3): 64 KiB blocks,
+  linked (block-dependent) blocks, content checksum.
+- Licence: original work (project licence).
+- Oracle: `lz4 -dc hello.lz4 | sha256sum`.
+- Expected: `8028ccc7d77b95173e0b3a92b83c5c92e4f1304d0238802c06296063b03b8976`.
+
+## hello_bx.lz4
+
+- Origin: `lz4 -q -BX --content-size hello.bin hello_bx.lz4` (lz4 1.9.3):
+  independent 256 KiB blocks, block checksums, content size, content checksum.
+- Licence: original work (project licence).
+- Oracle: `lz4 -dc hello_bx.lz4 | sha256sum`.
+- Expected: `8028ccc7d77b95173e0b3a92b83c5c92e4f1304d0238802c06296063b03b8976`.
+
+## rand_stored.lz4
+
+- Origin: `python3 -c "import random; open('rand.bin','wb').write(random.Random(1).randbytes(8192))"`
+  then `lz4 -q rand.bin rand_stored.lz4` (lz4 1.9.3). The data is incompressible,
+  so the CLI writes one uncompressed block (size word `0x80002000`).
+- Licence: original work (project licence).
+- Oracle: `lz4 -dc rand_stored.lz4 | sha256sum`.
+- Expected: `6e213fcc6b57c4d26b504d141e33820fe639df4248021e78aa7a401313877254`.
+
+## hello.tar.lz4
+
+- Origin: `lz4 -q hello.tar hello.tar.lz4` (lz4 1.9.3).
+- Licence: original work (project licence).
+- Oracle: `lz4 -dc hello.tar.lz4 | sha256sum`; `tar tvf` on the result.
+- Expected: `19cb581dfd2989219451ed3ecc05296ec1174b71df922558ede3982845d2967e`;
+  members `old.txt` 981173106, `new.txt` 1433664550.
+
+## hello.Z
+
+- Origin: `compress -c hello.bin > hello.Z` ((N)compress 4.2.4.6, default 16 bits,
+  block mode; flags byte `0x90`).
+- Licence: original work (project licence).
+- Oracle: `compress -dc < hello.Z | sha256sum`.
+- Expected: `8028ccc7d77b95173e0b3a92b83c5c92e4f1304d0238802c06296063b03b8976`.
+
+## hello_b12.Z
+
+- Origin: `compress -c -b 12 hello.bin > hello_b12.Z` (ncompress 4.2.4.6; flags
+  byte `0x8c`).
+- Licence: original work (project licence).
+- Oracle: `compress -dc < hello_b12.Z | sha256sum`.
+- Expected: `8028ccc7d77b95173e0b3a92b83c5c92e4f1304d0238802c06296063b03b8976`.
+
+## hello.tar.Z
+
+- Origin: `compress -c hello.tar > hello.tar.Z` (ncompress 4.2.4.6).
+- Licence: original work (project licence).
+- Oracle: `compress -dc < hello.tar.Z | sha256sum`; `tar tvf` on the result.
+- Expected: `19cb581dfd2989219451ed3ecc05296ec1174b71df922558ede3982845d2967e`;
+  members `old.txt` 981173106, `new.txt` 1433664550.
+
+## clear_b10.Z
+
+- Origin: `random.Random(3).randbytes(48 * 1024) + b"abcdefgh" * (8 * 1024)`
+  (114,688 bytes) compressed with `compress -c -b 10 clear.bin > clear_b10.Z`
+  (ncompress 4.2.4.6). The table fills during the random part; the ratio drop on
+  the repetitive part makes `compress` emit one clear code.
+- Licence: original work (project licence).
+- Oracle: `compress -dc < clear_b10.Z | sha256sum`.
+- Expected: `ff6032e338981229e72ca00676b13645adef549ab3132ab69f2bbcbaefa07deb`.
