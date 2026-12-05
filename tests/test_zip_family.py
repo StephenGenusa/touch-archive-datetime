@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import os
 import struct
+import sys
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -131,13 +133,37 @@ def test_zip_empty_file_is_corrupt(tmp_path: Path) -> None:
         run(ZipHandler(), FileType.ZIP, tmp_path, b"", "a.zip")
 
 
-def test_zip_missing_file_is_corrupt(tmp_path: Path) -> None:
-    """An unreadable file raises ``CorruptArchiveError``."""
+def test_zip_missing_file_raises_oserror(tmp_path: Path) -> None:
+    """A vanished file raises ``OSError``, not ``CorruptArchiveError``."""
     path = tmp_path / "gone.zip"
     source = make_source(write_file(tmp_path, "gone.zip", b""), FileType.ZIP)
     path.unlink()
-    with pytest.raises(CorruptArchiveError):
+    with pytest.raises(OSError):
         ZipHandler().newest_timestamp(source)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+def test_zip_unreadable_raises_permission_error(tmp_path: Path) -> None:
+    """A chmod-000 file propagates ``PermissionError``."""
+    path = write_file(tmp_path, "a.zip", canonical_zip())
+    source = make_source(path, FileType.ZIP)
+    path.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            ZipHandler().newest_timestamp(source)
+    finally:
+        path.chmod(0o644)
+
+
+def test_zip_unsupported_version_returns_none(tmp_path: Path) -> None:
+    """A ZIP needing an unsupported version is not corrupt."""
+    data = bytearray(canonical_zip())
+    pos = data.find(b"PK\x01\x02")
+    data[pos + 6 : pos + 8] = struct.pack("<H", 99)
+    assert run(ZipHandler(), FileType.ZIP, tmp_path, bytes(data), "a.zip") is None
 
 
 def test_zip_entry_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

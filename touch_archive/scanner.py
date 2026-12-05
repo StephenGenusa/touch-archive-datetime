@@ -70,7 +70,7 @@ class Scanner:
         if target.is_file():
             self._safe_process(target, stats)
         elif self._config.recursive:
-            for root, _dirs, files in os.walk(target):
+            for root, _dirs, files in os.walk(target, onerror=self._walk_error):
                 logger.info("Processing path %s", root)
                 for name in files:
                     self._safe_process(Path(root) / name, stats)
@@ -81,10 +81,15 @@ class Scanner:
         InvalidArchiveCleaner(self._config).clean(stats.invalid_files)
         return stats
 
+    @staticmethod
+    def _walk_error(error: OSError) -> None:
+        """Log a directory that ``os.walk`` could not list."""
+        logger.warning("Unable to read directory %s: %s", error.filename, error)
+
     def _safe_process(self, path: Path, stats: TouchStats) -> None:
         """Process one entry, skipping non-files and logging failures."""
         try:
-            if path.is_symlink() or not path.is_file():
+            if not path.is_file():
                 return
             self.process_file(path, stats)
         except KeyboardInterrupt:
@@ -105,7 +110,7 @@ class Scanner:
         try:
             size = path.stat().st_size
         except OSError as exc:
-            logger.warning("Unable to stat %s: %s", path, exc)
+            logger.warning("Unable to read %s: %s", path, exc)
             return
 
         if size == 0:
@@ -113,7 +118,11 @@ class Scanner:
             return
 
         toucher = FileToucher(config, stats)
-        file_type = self._detector.detect(path)
+        try:
+            file_type = self._detector.detect(path)
+        except OSError as exc:
+            logger.warning("Unable to read %s: %s", path, exc)
+            return
         if file_type is None:
             if ext in FLAGGABLE_EXTENSIONS:
                 logger.warning("%s: unrecognized or corrupt archive header", path)
@@ -137,6 +146,9 @@ class Scanner:
             else:
                 logger.debug("%s: corrupt structure ignored (%s)", path, exc)
             return
+        except OSError as exc:
+            logger.warning("Unable to read %s: %s", path, exc)
+            return
         except Exception as exc:
             logger.warning("Failed to read %s: %s", path, exc)
             return
@@ -158,6 +170,9 @@ class Scanner:
             return None
         try:
             return fallback.newest_timestamp(path)
+        except OSError as exc:
+            logger.warning("Unable to read %s: %s", path, exc)
+            return None
         except Exception as exc:
             logger.debug("Fallback failed for %s: %s", path, exc)
             return None

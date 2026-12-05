@@ -133,6 +133,32 @@ def test_cleaner_declined_deletes_nothing(tmp_path: Path) -> None:
     assert path.exists()
 
 
+def test_cleaner_prompt_defaults(tmp_path: Path) -> None:
+    path = _file(tmp_path)
+    asked: list[tuple[str, str]] = []
+
+    def confirm(question: str, default: str) -> bool:
+        asked.append((question, default))
+        return True
+
+    config = TouchConfig(delete_invalid_archives=True)
+    cleaner = InvalidArchiveCleaner(config, confirm=confirm)
+    cleaner._load_trash = lambda: lambda p: None  # type: ignore[method-assign]
+    cleaner.clean([path])
+    assert [d for _q, d in asked] == ["no", "yes"]
+
+
+def test_cleaner_trash_path(tmp_path: Path) -> None:
+    path = _file(tmp_path)
+    trashed: list[str] = []
+    config = TouchConfig(delete_invalid_archives=True, interactive=False)
+    cleaner = InvalidArchiveCleaner(config)
+    cleaner._load_trash = lambda: trashed.append  # type: ignore[method-assign]
+    cleaner.clean([path])
+    assert trashed == [str(path)]
+    assert path.exists()
+
+
 def test_cleaner_confirmed_unlinks(tmp_path: Path) -> None:
     path = _file(tmp_path)
     config = TouchConfig(delete_invalid_archives=True, use_trash=False)

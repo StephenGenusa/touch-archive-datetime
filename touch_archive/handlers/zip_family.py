@@ -57,17 +57,18 @@ class ZipScanningHandler(ArchiveHandler):
 
         Raises:
             CorruptArchiveError: If the ZIP structure is unreadable.
+            OSError: If the file cannot be read.
         """
         self._validate_prefix(source)
         try:
             with zipfile.ZipFile(source.path, "r") as archive:
                 members = islice(archive.infolist(), MAX_ARCHIVE_ENTRIES)
                 return newest_valid(_member_timestamp(m.date_time) for m in members)
+        except NotImplementedError:
+            return None
         except (
             zipfile.BadZipFile,
             zipfile.LargeZipFile,
-            OSError,
-            NotImplementedError,
             ValueError,
             struct.error,
             EOFError,
@@ -112,26 +113,23 @@ class CrxHandler(ZipScanningHandler):
         Raises:
             CorruptArchiveError: If the header is invalid or inconsistent.
         """
-        try:
-            with BinaryReader.open(source.path) as reader:
-                if reader.read_exact(4) != _CRX_MAGIC:
-                    raise CorruptArchiveError("bad CRX magic")
-                (version,) = reader.unpack("<I")
-                if version == 2:
-                    pubkey_len, sig_len = reader.unpack("<II")
-                    start = 16 + pubkey_len + sig_len
-                elif version == 3:
-                    (header_size,) = reader.unpack("<I")
-                    start = 12 + header_size
-                else:
-                    raise CorruptArchiveError(f"unsupported CRX version {version}")
-                if start + len(_ZIP_LOCAL_MAGIC) > reader.size:
-                    raise CorruptArchiveError("CRX header exceeds file size")
-                reader.seek(start)
-                if reader.read_exact(len(_ZIP_LOCAL_MAGIC)) != _ZIP_LOCAL_MAGIC:
-                    raise CorruptArchiveError("no ZIP after CRX header")
-        except OSError as exc:
-            raise CorruptArchiveError(str(exc)) from exc
+        with BinaryReader.open(source.path) as reader:
+            if reader.read_exact(4) != _CRX_MAGIC:
+                raise CorruptArchiveError("bad CRX magic")
+            (version,) = reader.unpack("<I")
+            if version == 2:
+                pubkey_len, sig_len = reader.unpack("<II")
+                start = 16 + pubkey_len + sig_len
+            elif version == 3:
+                (header_size,) = reader.unpack("<I")
+                start = 12 + header_size
+            else:
+                raise CorruptArchiveError(f"unsupported CRX version {version}")
+            if start + len(_ZIP_LOCAL_MAGIC) > reader.size:
+                raise CorruptArchiveError("CRX header exceeds file size")
+            reader.seek(start)
+            if reader.read_exact(len(_ZIP_LOCAL_MAGIC)) != _ZIP_LOCAL_MAGIC:
+                raise CorruptArchiveError("no ZIP after CRX header")
 
 
 @REGISTRY.register

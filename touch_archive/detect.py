@@ -301,19 +301,19 @@ class FileTypeDetector:
             path: File to inspect.
 
         Returns:
-            The detected type, or ``None`` if unknown, empty or unreadable.
+            The detected type, or ``None`` if unknown or empty.
+
+        Raises:
+            OSError: If the file cannot be opened or read.
         """
         ext = split_extension(path.name)[1].lower()
-        try:
-            with path.open("rb") as fh:
-                size = os.fstat(fh.fileno()).st_size
-                head = fh.read(self.HEADER_BYTES)
-                found = self.sniff(head, ext=ext)
-                if found is not None or not head:
-                    return found
-                return self._detect_with_seeks(fh, head, size)
-        except OSError:
-            return None
+        with path.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            head = fh.read(self.HEADER_BYTES)
+            found = self.sniff(head, ext=ext)
+            if found is not None or not head:
+                return found
+            return self._detect_with_seeks(fh, head, size)
 
     def _detect_with_seeks(
         self, fh: BinaryIO, head: bytes, size: int

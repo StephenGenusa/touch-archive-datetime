@@ -154,7 +154,8 @@ def test_negative(tmp_path: Path, data: bytes) -> None:
 
 
 def test_nonexistent_path(tmp_path: Path) -> None:
-    assert FileTypeDetector().detect(tmp_path / "missing.bin") is None
+    with pytest.raises(OSError):
+        FileTypeDetector().detect(tmp_path / "missing.bin")
 
 
 def test_ioc_plain_xml_needs_extension_or_marker(tmp_path: Path) -> None:
@@ -361,8 +362,9 @@ def test_elf_bad_ident(tmp_path: Path, cls_byte: int, data_byte: int) -> None:
     assert _detect(tmp_path, data) is None
 
 
-def test_directory_is_none(tmp_path: Path) -> None:
-    assert FileTypeDetector().detect(tmp_path) is None
+def test_directory_raises(tmp_path: Path) -> None:
+    with pytest.raises(OSError):
+        FileTypeDetector().detect(tmp_path)
 
 
 def test_short_zero_file(tmp_path: Path) -> None:
@@ -391,6 +393,7 @@ def test_unreadable_file(tmp_path: Path) -> None:
     try:
         if os.access(path, os.R_OK):
             pytest.skip("running with permission overrides")
-        assert FileTypeDetector().detect(path) is None
+        with pytest.raises(OSError):
+            FileTypeDetector().detect(path)
     finally:
         path.chmod(0o600)

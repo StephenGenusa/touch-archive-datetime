@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -145,10 +146,12 @@ def test_corrupt_non_flaggable_not_invalid(
     tmp_path: Path, name: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = _mk(tmp_path / name)
-    scanner = _scanner(CorruptHandler, {name: FileType.ZIP}, fallback=Fallback())
+    fb = Fallback()
+    scanner = _scanner(CorruptHandler, {name: FileType.ZIP}, fallback=fb)
     with caplog.at_level(logging.DEBUG):
         stats = scanner.scan(path)
     assert stats.invalid_files == []
+    assert fb.calls == []
     assert path.stat().st_mtime == OLD + 10_000
 
 
@@ -281,3 +284,113 @@ def test_keyboard_interrupt_propagates(tmp_path: Path) -> None:
     _mk(tmp_path / "a.zip")
     with pytest.raises(KeyboardInterrupt):
         _scanner(Interrupt, {"a.zip": FileType.ZIP}).scan(tmp_path)
+
+
+_NEEDS_POSIX_USER = pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions and a non-root user",
+)
+
+
+def _real_zip(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("m.txt", (2001, 2, 3, 4, 5, 6)), "x")
+    os.utime(path, (OLD + 10_000, OLD + 10_000))
+    return path
+
+
+@_NEEDS_POSIX_USER
+def test_real_unreadable_zip_not_invalid(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import touch_archive.handlers  # noqa: F401  (ensure real handlers)
+
+    locked = _real_zip(tmp_path / "a.zip")
+    good = _real_zip(tmp_path / "b.zip")
+    locked.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING):
+            stats = Scanner(TouchConfig(rename_github_archives=False)).scan(tmp_path)
+    finally:
+        locked.chmod(0o644)
+    assert stats.invalid_files == []
+    assert "Unable to read" in caplog.text
+    assert good.stat().st_mtime != OLD + 10_000
+    assert stats.touched == 1
+
+
+def test_vanished_file_not_invalid(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Vanishing:
+        def detect(self, path: Path) -> FileType | None:
+            raise FileNotFoundError(path)
+
+    path = _mk(tmp_path / "a.zip")
+    scanner = Scanner(TouchConfig(), registry=HandlerRegistry(), detector=Vanishing())
+    with caplog.at_level(logging.WARNING):
+        stats = scanner.scan(path)
+    assert stats.invalid_files == []
+    assert "Unable to read" in caplog.text
+
+
+def test_handler_oserror_not_invalid(tmp_path: Path) -> None:
+    class Denied(ArchiveHandler):
+        file_types = frozenset({FileType.ZIP})
+
+        def newest_timestamp(self, source: ArchiveSource) -> float | None:
+            raise PermissionError("denied")
+
+    path = _mk(tmp_path / "a.zip")
+    stats = _scanner(Denied, {"a.zip": FileType.ZIP}).scan(path)
+    assert stats.invalid_files == []
+
+
+_SYMLINKS = pytest.mark.skipif(
+    sys.platform == "win32", reason="symlinks need privileges on Windows"
+)
+
+
+@_SYMLINKS
+def test_symlink_to_file_is_processed(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real = _mk(real_dir / "a.zip")
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    (scan_dir / "link.zip").symlink_to(real)
+    mapping: dict[str, FileType | None] = {"link.zip": FileType.ZIP}
+    stats = _scanner(OkHandler, mapping).scan(scan_dir)
+    assert stats.processed == 1
+    assert real.stat().st_mtime == OLD
+
+
+@_SYMLINKS
+def test_symlinked_directory_not_followed(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real = _mk(real_dir / "a.zip")
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    (scan_dir / "linkdir").symlink_to(real_dir, target_is_directory=True)
+    stats = _scanner(OkHandler, {"a.zip": FileType.ZIP}).scan(scan_dir)
+    assert stats.processed == 0
+    assert real.stat().st_mtime == OLD + 10_000
+
+
+@_NEEDS_POSIX_USER
+def test_unreadable_directory_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    good = _mk(tmp_path / "b.zip")
+    locked.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING):
+            stats = _scanner(OkHandler, {"b.zip": FileType.ZIP}).scan(tmp_path)
+    finally:
+        locked.chmod(0o755)
+    assert "Unable to read directory" in caplog.text
+    assert good.stat().st_mtime == OLD
+    assert stats.processed == 1
