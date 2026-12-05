@@ -104,3 +104,76 @@ content; same licence as the project). Two inputs are used:
 - Licence: original work (project licence).
 - Oracle: `compress -dc < clear_b10.Z | sha256sum`.
 - Expected: `ff6032e338981229e72ca00676b13645adef549ab3132ab69f2bbcbaefa07deb`.
+
+## Package fixtures (Task 8)
+
+Local-tool fixtures use members `old.txt` (mtime `2001-02-03T04:05:06Z`, 981173106)
+and `new.txt` (`2015-06-07T08:09:10Z`, 1433664550), set with `touch -d` under
+`TZ=UTC`. libarchive samples come from
+`https://raw.githubusercontent.com/libarchive/libarchive/master/libarchive/test/<name>.uu`
+(uudecoded; libarchive test suite, BSD 2-clause licence).
+
+### pkg_hello.a
+
+- Origin: `cd src && ar rcU ../hello.a old.txt new.txt` (GNU ar 2.38; `U` keeps mtimes).
+- Licence: original work (project licence).
+- Oracle: `ar tv pkg_hello.a` lists `Feb 3 04:05 2001 old.txt`, `Jun 7 08:09 2015 new.txt`.
+- Expected: 1433664550.
+
+### pkg_hello.deb
+
+- Origin: `dpkg-deb -Zgzip --root-owner-group --build pkg hello.deb`; package with
+  `usr/share/hello/{old,new}.txt` (mtimes as above, all directories and
+  `DEBIAN/control` touched to the OLD time). Outer `ar` members carry the build time.
+- Licence: original work (project licence).
+- Oracle: `dpkg-deb -c pkg_hello.deb` lists `new.txt 2015-06-07 08:09`, others 2001-02-03.
+- Expected: 1433664550 (inner `data.tar.gz`, not the newer outer build time).
+
+### pkg_hello_newc.cpio, pkg_hello_crc.cpio, pkg_hello_odc.cpio, pkg_hello_bin.cpio
+
+- Origin: `printf 'old.txt\nnew.txt\n' | cpio -o -H <newc|crc|odc|bin> --quiet`
+  (GNU cpio; `bin` is little-endian).
+- Licence: original work (project licence).
+- Oracle: `cpio -tv < file` lists `Feb 3 2001 old.txt` and `Jun 7 2015 new.txt`.
+- Expected: 1433664550 for each.
+
+### pkg_cpio_bin_be.cpio, pkg_cpio_bin_le.cpio
+
+- Origin: libarchive `test_read_format_cpio_bin_be.cpio.uu` / `..._bin_le.cpio.uu`.
+- Licence: BSD 2-clause (libarchive).
+- Oracle: `7z l -slt file` reports `Modified = 2009-04-25 12:56:15` (UTC);
+  `cpio -tv` agrees (`Apr 25 2009`) and warns about reverse byte order for `be`.
+- Expected: 1240664175 for both.
+
+### pkg_cab_1.cab
+
+- Origin: libarchive `test_read_format_cab_1.cab.uu`.
+- Licence: BSD 2-clause (libarchive).
+- Oracle: `cabextract -l pkg_cab_1.cab` lists `17.12.2010 20:42:12` for all three
+  files (DOS local time).
+- Expected: `datetime(2010, 12, 17, 20, 42, 12).timestamp()`.
+
+### pkg_gzip_cpio.rpm
+
+- Origin: libarchive `test_read_format_cpio_svr4_gzip_rpm.rpm.uu`.
+- Licence: BSD 2-clause (libarchive).
+- Oracle: `uv run --with rpmfile` reading `headers['buildtime']` = 1258927645 and
+  `headers['filemtimes']` = (86401, 86401, 86401); `7z l -slt` shows
+  `Created = 2009-11-22 16:07:25` in UTC-6, the same instant.
+- Expected: 1258927645 (the file mtimes predate `MIN_VALID_TIMESTAMP`, so the
+  build time is used).
+
+### pkg_mtime.xar
+
+- Origin: libarchive `test_read_format_xar_large_mode.xar.uu` (one file, `<mtime>`
+  and `<ctime>` `2026-05-13T18:29:58Z`, TOC `<creation-time>` 2026-05-13T18:32:04).
+- Licence: BSD 2-clause (libarchive).
+- Oracle: `7z l -slt` reports `Modified = 2026-05-13 12:29:58` (UTC-6).
+- Expected: 1778696998.
+
+### pkg_no_time.xar
+
+- Origin: libarchive `test_read_format_xar_empty_xattr.xar.uu` (TOC has no time fields).
+- Licence: BSD 2-clause (libarchive).
+- Oracle: `7z l -slt` shows an empty `Modified` for the file.
+- Expected: no timestamp (`None`).
