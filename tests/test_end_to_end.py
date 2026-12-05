@@ -17,7 +17,7 @@ from conftest import DATA_DIR, NEW_TS
 
 import touch_archive
 from touch_archive import REGISTRY, FileType, Scanner, TouchConfig
-from touch_archive.models import FLAGGABLE_EXTENSIONS, KNOWN_ARCHIVE_EXTENSIONS
+from touch_archive.models import EMPTY_DELETABLE_EXTENSIONS, FLAGGABLE_EXTENSIONS
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -115,8 +115,8 @@ def test_every_file_type_has_a_handler() -> None:
     assert missing == []
 
 
-def test_flaggable_extensions_are_known_archive_extensions() -> None:
-    assert FLAGGABLE_EXTENSIONS <= KNOWN_ARCHIVE_EXTENSIONS
+def test_flaggable_extensions_are_empty_deletable() -> None:
+    assert FLAGGABLE_EXTENSIONS <= EMPTY_DELETABLE_EXTENSIONS
 
 
 def test_directory_of_all_fixtures_plus_decoys(tmp_path: Path) -> None:

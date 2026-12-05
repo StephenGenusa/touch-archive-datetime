@@ -255,3 +255,11 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy
 
 > [!IMPORTANT]
 > **Corrupt Archive Detection:** A file is reported invalid only when its extension is flaggable and its structure is bad, but no detector is perfect. Always inspect the reported invalid files (or run with `--dry-run` first) before confirming deletion with `--delete-invalid`, and prefer the trash (the default) over permanent deletion.
+
+## License
+
+`touch-archive` is released under the MIT License; see [LICENSE](LICENSE).
+Licences of the redistributed test fixtures and of the runtime dependencies are
+listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The standalone
+binary bundles GPL-2.0 (hachoir) and LGPL-2.1-or-later (py7zr and related)
+packages, so distributing the binary is subject to the GPL's terms.

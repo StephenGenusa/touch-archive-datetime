@@ -204,14 +204,8 @@ FLAGGABLE_EXTENSIONS: Final[frozenset[str]] = (
     )
 )  # fmt: skip
 
-# Every archive extension. Excludes .exe and .appimage. ``.zpaq`` is not
-# flaggable: an encrypted ZPAQ archive has no magic to recognise.
-KNOWN_ARCHIVE_EXTENSIONS: Final[frozenset[str]] = FLAGGABLE_EXTENSIONS | frozenset(
-    {
-        ".a", ".ar", ".pkg", ".arc", ".sit", ".iso", ".udf", ".sfs", ".snap",
-        ".esd", ".vhd", ".dmg", ".zpaq",
-    }
-)  # fmt: skip
+# ``.zpaq`` is not flaggable: an encrypted ZPAQ archive has no magic to
+# recognise.
 
 # Zero-byte files deleted by --delete-empty. Extensions also used by
 # non-archive files (.a, .pkg, .arc, .vhd, ...) are left alone.
