@@ -557,7 +557,9 @@ def test_deb_missing_zstd_skips_member(
 ) -> None:
     import touch_archive.handlers.packages as packages
 
-    def no_zstd(raw: BinaryIO, file_type: FileType) -> BinaryIO:
+    def no_zstd(
+        raw: BinaryIO, file_type: FileType, size: int | None = None
+    ) -> BinaryIO:
         raise LookupError("zstd")
 
     monkeypatch.setattr(packages, "open_decompressed", no_zstd)

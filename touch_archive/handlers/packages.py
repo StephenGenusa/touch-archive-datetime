@@ -25,7 +25,7 @@ from touch_archive.models import (
     ArchiveSource,
     FileType,
 )
-from touch_archive.streams import open_decompressed
+from touch_archive.streams import DecompressionLimitError, open_decompressed
 from touch_archive.timestamps import (
     dos_datetime_to_timestamp,
     newest_valid,
@@ -218,7 +218,9 @@ class ArHandler(ArchiveHandler):
     the inner members yield nothing or cannot be recognised. Inner members are
     read through a bounded window of the open file and decompressed in memory.
     Thin archives are not supported. GNU ``//`` and ``/`` members and BSD
-    ``#1/<len>`` names are handled.
+    ``#1/<len>`` names are handled. If an inner member exceeds the
+    decompression ratio budget the whole file is skipped (``None``, with a
+    warning), so no partial timestamp is applied.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.AR})
@@ -233,10 +235,29 @@ class ArHandler(ArchiveHandler):
             source: The detected archive.
 
         Returns:
-            POSIX seconds, or ``None`` if none is available.
+            POSIX seconds, or ``None`` if none is available or an inner
+            stream exceeded the decompression ratio limit.
 
         Raises:
             CorruptArchiveError: If the structure or an inner stream is bad.
+            OSError: If the file cannot be read.
+        """
+        try:
+            return self._scan(source)
+        except DecompressionLimitError as exc:
+            logger.warning(
+                "%s: skipped, decompression ratio limit exceeded (%s)",
+                source.path,
+                exc,
+            )
+            return None
+
+    def _scan(self, source: ArchiveSource) -> float | None:
+        """Walk the members; see :meth:`newest_timestamp`.
+
+        Raises:
+            CorruptArchiveError: If the structure or an inner stream is bad.
+            DecompressionLimitError: If an inner stream exceeds its budget.
             OSError: If the file cannot be read.
         """
         outer: list[float | None] = []
@@ -342,7 +363,7 @@ class ArHandler(ArchiveHandler):
                 stream = window
             elif file_type in _DEB_COMPRESSED:
                 try:
-                    stream = open_decompressed(window, file_type)
+                    stream = open_decompressed(window, file_type, size)
                 except LookupError:
                     return None
             else:

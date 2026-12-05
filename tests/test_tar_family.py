@@ -403,23 +403,73 @@ def test_gem_dot_slash_metadata(tmp_path: Path, tar_handler: TarHandler) -> None
     assert abs(result - 1433635200) < 86400
 
 
-@pytest.mark.parametrize("typeflag", [b"x", b"L", b"K"])
-def test_huge_header_payload_rejected(
-    tmp_path: Path, tar_handler: TarHandler, typeflag: bytes
+_PAYLOAD_CAP = 1024 * 1024
+_PAYLOAD_SIZE = 2 * 1024 * 1024
+
+
+def _oversized_header_tar(typeflag: bytes) -> bytes:
+    """A tar whose first header carries a real, well-formed 2 MiB payload.
+
+    Without the guard the payload parses cleanly (a long pax comment or a
+    GNU long name), so the archive would be read successfully.
+    """
+    if typeflag in (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+        payload = b"a" * (_PAYLOAD_SIZE - 1) + b"\0"
+    else:
+        body = b" comment=" + b"c" * (_PAYLOAD_SIZE - 32) + b"\n"
+        length = len(body) + 7
+        payload = b"%d" % length + body
+        assert len(payload) == length
+    header = tarfile.TarInfo("././@LongLink")
+    header.type = typeflag
+    header.size = len(payload)
+    out = header.tobuf(tarfile.GNU_FORMAT) + payload
+    out += b"\0" * (-len(payload) % 512)
+    member = tarfile.TarInfo("new.txt")
+    member.mtime = NEW_TS
+    out += member.tobuf(tarfile.GNU_FORMAT)
+    return out + b"\0" * 1024
+
+
+@pytest.mark.parametrize(
+    "typeflag",
+    [
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.SOLARIS_XHDTYPE,
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+    ],
+)
+def test_oversized_header_payload_rejected(
+    tmp_path: Path,
+    comp_handler: CompressedStreamHandler,
+    monkeypatch: pytest.MonkeyPatch,
+    typeflag: bytes,
 ) -> None:
-    info = tarfile.TarInfo("hdr")
-    info.type = typeflag
-    info.size = 2**40
-    block = info.tobuf(tarfile.GNU_FORMAT)
-    path = write_file(tmp_path, "h.tar", block + b"\0" * 1024)
+    data = _oversized_header_tar(typeflag)
+    # Sanity: the archive is well formed, so only the guard can reject it.
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r|") as archive:
+        assert [m.mtime for m in archive][-1] == NEW_TS
+    monkeypatch.setattr(models, "MAX_HEADER_ALLOC_BYTES", _PAYLOAD_CAP)
+    path = write_file(tmp_path, "h.tar.gz", gzip.compress(data))
     tracemalloc.start()
     try:
         with pytest.raises(CorruptArchiveError):
-            tar_handler.newest_timestamp(make_source(path, FileType.TAR))
+            run(comp_handler, path, FileType.GZIP)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 80 * 1024 * 1024
+    assert peak < _PAYLOAD_SIZE // 2
+
+
+def test_header_payload_at_cap_is_accepted(
+    tmp_path: Path, tar_handler: TarHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _oversized_header_tar(tarfile.XHDTYPE)
+    monkeypatch.setattr(models, "MAX_HEADER_ALLOC_BYTES", _PAYLOAD_SIZE)
+    path = write_file(tmp_path, "ok.tar", data)
+    assert tar_handler.newest_timestamp(make_source(path, FileType.TAR)) == NEW_TS
 
 
 def test_gzip_crc_trailer_error_is_corrupt(
@@ -473,7 +523,9 @@ def test_one_byte_reads_still_recognise_tar(
 ) -> None:
     import touch_archive.handlers.tar_family as module
 
-    def trickle(raw: object, file_type: FileType) -> io.BufferedReader:
+    def trickle(
+        raw: object, file_type: FileType, size: int | None = None
+    ) -> io.BufferedReader:
         return io.BufferedReader(TrickleRaw(canonical_tar()), buffer_size=1)
 
     monkeypatch.setattr(module, "open_decompressed", trickle)
@@ -501,7 +553,9 @@ def test_raw_oserror_propagates_through_handler(
             self._pos += count
             return count
 
-    def failing(raw: object, file_type: FileType) -> io.BufferedReader:
+    def failing(
+        raw: object, file_type: FileType, size: int | None = None
+    ) -> io.BufferedReader:
         return real_open(FailingFile(data), file_type)  # type: ignore[arg-type]
 
     monkeypatch.setattr(module, "open_decompressed", failing)

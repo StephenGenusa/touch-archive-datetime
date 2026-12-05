@@ -10,6 +10,10 @@ for LZW), so ``tarfile.open(fileobj=reader, mode="r|")`` can stream an archive
 without holding it in memory.
 
 The caller enforces ``MAX_PURE_PYTHON_STREAM_BYTES``; these readers do not.
+:func:`open_decompressed` enforces the decompression work budget for every
+format: once the output exceeds both ``DECOMPRESSION_RATIO_FLOOR_BYTES`` and
+``MAX_DECOMPRESSION_RATIO`` times the compressed size, reading raises
+:class:`DecompressionLimitError`.
 """
 
 from __future__ import annotations
@@ -26,10 +30,22 @@ from collections.abc import Buffer, Callable
 from types import ModuleType
 from typing import BinaryIO, Final, cast
 
+import touch_archive.models as models
 from touch_archive.errors import CorruptArchiveError
 from touch_archive.models import FileType
 
 _CHUNK: Final[int] = 64 * 1024
+
+
+class DecompressionLimitError(Exception):
+    """Decompressed output exceeded the work budget of its compressed input.
+
+    Deliberately not an ``OSError``, ``CorruptArchiveError``, ``ValueError``
+    or ``EOFError``, so neither ``tarfile`` nor a handler's corrupt-data
+    handling can turn it into a "corrupt" verdict. Handlers catch it and skip
+    the file.
+    """
+
 
 # --- shared plumbing --------------------------------------------------------
 
@@ -854,7 +870,64 @@ _STDLIB_TYPES: Final[frozenset[FileType]] = frozenset(
 )
 
 
-def open_decompressed(raw: BinaryIO, file_type: FileType) -> io.BufferedReader:
+class _BudgetedReader(io.RawIOBase):
+    """Count decoded bytes and stop once they exceed the work budget."""
+
+    def __init__(self, inner: _DecodingReader | _StdlibReader, limit: int) -> None:
+        super().__init__()
+        self._inner = inner
+        self._limit = limit
+        self._produced = 0
+
+    def readable(self) -> bool:
+        """Return ``True``: the reader supports reading."""
+        return True
+
+    def readinto(self, buffer: Buffer) -> int:
+        """Decode into ``buffer``, charging the output to the budget.
+
+        Raises:
+            DecompressionLimitError: If the total output exceeds the budget.
+        """
+        count = self._inner.readinto(buffer)
+        self._produced += count
+        if self._produced > self._limit:
+            raise DecompressionLimitError(
+                f"decompressed output passed {self._limit} bytes"
+            )
+        return count
+
+    def close(self) -> None:
+        """Close the decoder (and, unless released, the underlying stream)."""
+        if not self.closed:
+            self._inner.close()
+        super().close()
+
+    def _release_raw(self) -> None:
+        """Stop owning the underlying stream: ``close()`` leaves it open."""
+        self._inner._release_raw()
+
+
+def decompression_budget(compressed_size: int | None) -> int:
+    """Return the most output allowed for ``compressed_size`` input bytes.
+
+    Args:
+        compressed_size: Size of the compressed data in bytes, or ``None``
+            if unknown (the floor alone applies).
+
+    Returns:
+        ``max(DECOMPRESSION_RATIO_FLOOR_BYTES,
+        MAX_DECOMPRESSION_RATIO * compressed_size)``.
+    """
+    return max(
+        models.DECOMPRESSION_RATIO_FLOOR_BYTES,
+        models.MAX_DECOMPRESSION_RATIO * (compressed_size or 0),
+    )
+
+
+def open_decompressed(
+    raw: BinaryIO, file_type: FileType, compressed_size: int | None = None
+) -> io.BufferedReader:
     """Open a decompressing reader over ``raw``.
 
     The header is checked before returning. On success the returned reader
@@ -865,23 +938,28 @@ def open_decompressed(raw: BinaryIO, file_type: FileType) -> io.BufferedReader:
         raw: Binary stream positioned at the start of the compressed data.
         file_type: One of ``GZIP``, ``BZIP2``, ``XZ``, ``LZMA`` (lzma-alone),
             ``ZSTD``, ``LZIP``, ``LZ4`` or ``COMPRESS_Z``.
+        compressed_size: Size of the compressed data, which sets the
+            decompression work budget (see :func:`decompression_budget`);
+            ``None`` applies only ``DECOMPRESSION_RATIO_FLOOR_BYTES``.
 
     Returns:
-        A buffered reader yielding the decompressed bytes.
+        A buffered reader yielding the decompressed bytes. Reading from it
+        raises ``DecompressionLimitError`` once the budget is exceeded.
 
     Raises:
         CorruptArchiveError: If the header is malformed.
         LookupError: If ``file_type`` is ``ZSTD`` and no zstd module is available.
         ValueError: If ``file_type`` is not a compressed-stream format.
     """
-    reader: _DecodingReader | _StdlibReader
+    decoder: _DecodingReader | _StdlibReader
     pure = _PURE_READERS.get(file_type)
     if pure is not None:
-        reader = pure(raw)
+        decoder = pure(raw)
     elif file_type in _STDLIB_TYPES:
-        reader = _stdlib_stream(raw, file_type)
+        decoder = _stdlib_stream(raw, file_type)
     else:
         raise ValueError(f"{file_type.name} is not a compressed stream format")
+    reader = _BudgetedReader(decoder, decompression_budget(compressed_size))
     buffered: io.BufferedReader = io.BufferedReader(reader, _CHUNK)
     try:
         buffered.peek(1)

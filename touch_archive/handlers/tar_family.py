@@ -10,7 +10,7 @@ import tarfile
 import zlib
 from collections.abc import Buffer
 from itertools import islice
-from typing import BinaryIO, ClassVar, Final, cast
+from typing import BinaryIO, ClassVar, Final
 
 from dateutil import parser as dateutil_parser
 
@@ -23,7 +23,7 @@ from touch_archive.handlers.base import (
     StreamHandler,
 )
 from touch_archive.models import MAX_ARCHIVE_ENTRIES, ArchiveSource, FileType
-from touch_archive.streams import open_decompressed
+from touch_archive.streams import DecompressionLimitError, open_decompressed
 from touch_archive.timestamps import datetime_to_timestamp, newest_valid
 
 logger: Final[logging.Logger] = logging.getLogger("touch_archive")
@@ -38,41 +38,41 @@ _PURE_PYTHON_TYPES: Final[frozenset[FileType]] = frozenset(
 )
 
 
-class _GuardedStream:
-    """Stream wrapper that refuses header-sized reads above the allocation cap.
+_HEADER_PAYLOAD_TYPES: Final[frozenset[bytes]] = frozenset(
+    {
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.SOLARIS_XHDTYPE,
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+    }
+)
 
-    ``tarfile`` reads pax and GNU long-name payloads with one ``read(size)``
-    call of the declared size, so an absurd declared size would otherwise be
-    allocated. Member data is skipped in chunks of at most 10 KiB, so only
-    header payloads can exceed the cap.
+
+class _GuardedTarInfo(tarfile.TarInfo):
+    """``TarInfo`` that refuses header payloads above the allocation cap.
+
+    ``tarfile`` reads a pax or GNU long-name payload into memory in full
+    before parsing it (in 1 MiB chunks on Python 3.13+, in one read before
+    that), so an absurd declared size would otherwise be allocated. The size
+    is checked in ``_proc_member``, the documented extension point, before any
+    payload byte is read; the subclass is used for every following header too.
     """
 
-    def __init__(self, stream: BinaryIO) -> None:
-        self._stream = stream
-
-    def read(self, size: int = -1) -> bytes:
-        """Read ``size`` bytes.
+    def _proc_member(self, archive: tarfile.TarFile) -> tarfile.TarInfo:
+        """Reject an oversized header payload, then process as usual.
 
         Raises:
-            CorruptArchiveError: If ``size`` exceeds ``MAX_HEADER_ALLOC_BYTES``.
+            CorruptArchiveError: If a pax or GNU long-name header declares
+                more than ``MAX_HEADER_ALLOC_BYTES``.
         """
-        if size > models.MAX_HEADER_ALLOC_BYTES:
-            raise CorruptArchiveError(f"TAR header payload of {size} bytes")
-        return self._stream.read(size)
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._stream, name)
-
-
-class _GuardedTarFile(tarfile.TarFile):
-    """``TarFile`` whose stream is wrapped in ``_GuardedStream``."""
-
-    def __init__(
-        self, name: object = None, mode: str = "r", fileobj: object = None, **kw: object
-    ) -> None:
-        if fileobj is not None:
-            fileobj = _GuardedStream(cast(BinaryIO, fileobj))
-        super().__init__(name, mode, fileobj, **kw)  # type: ignore[arg-type]
+        if (
+            self.type in _HEADER_PAYLOAD_TYPES
+            and self.size > models.MAX_HEADER_ALLOC_BYTES
+        ):
+            raise CorruptArchiveError(f"TAR header payload of {self.size} bytes")
+        processed: tarfile.TarInfo = super()._proc_member(archive)  # type: ignore[misc]
+        return processed
 
 
 class _PrefixedStream(io.RawIOBase):
@@ -218,7 +218,9 @@ class TarHandler(StreamHandler):
         mtimes: list[float] = []
         gem_meta: bytes | None = None
         try:
-            with _GuardedTarFile.open(fileobj=stream, mode="r|") as archive:
+            with tarfile.open(
+                fileobj=stream, mode="r|", tarinfo=_GuardedTarInfo
+            ) as archive:
                 for member in islice(archive, MAX_ARCHIVE_ENTRIES):
                     mtimes.append(float(member.mtime))
                     if (
@@ -244,7 +246,9 @@ class CompressedStreamHandler(ArchiveHandler):
 
     It decompresses in a streaming fashion, peeks the first 512 bytes and hands
     the stream to the registered stream handler that recognises it. A gzip file
-    with no recognised content yields the gzip header MTIME.
+    with no recognised content yields the gzip header MTIME. A stream that
+    exceeds the decompression ratio budget is skipped (``None``, with a
+    warning); it is never reported corrupt.
 
     Attributes:
         registry: Registry used to find the inner handler; the global one when
@@ -284,7 +288,8 @@ class CompressedStreamHandler(ArchiveHandler):
             source: The detected compressed file.
 
         Returns:
-            POSIX seconds, or ``None`` if none is available.
+            POSIX seconds, or ``None`` if none is available or the
+            decompression ratio limit was exceeded.
 
         Raises:
             CorruptArchiveError: If the compressed or inner data is corrupt.
@@ -296,20 +301,28 @@ class CompressedStreamHandler(ArchiveHandler):
         ):
             logger.debug("Skipping oversized %s: %s", source.ext, source.path)
             return None
-        with source.path.open("rb") as raw:
-            try:
-                stream = open_decompressed(raw, source.file_type)
-            except LookupError:
-                logger.debug("zstd unavailable, skipping %s", source.path)
-                return None
-            with stream:
-                head = _read_head(stream)
-                if not head:
+        try:
+            with source.path.open("rb") as raw:
+                try:
+                    stream = open_decompressed(raw, source.file_type, source.size)
+                except LookupError:
+                    logger.debug("zstd unavailable, skipping %s", source.path)
                     return None
-                handler = self.registry.find_stream_handler(head)
-                if handler is not None:
-                    replay = io.BufferedReader(_PrefixedStream(head, stream))
-                    return handler.newest_from_stream(replay)
+                with stream:
+                    head = _read_head(stream)
+                    if not head:
+                        return None
+                    handler = self.registry.find_stream_handler(head)
+                    if handler is not None:
+                        replay = io.BufferedReader(_PrefixedStream(head, stream))
+                        return handler.newest_from_stream(replay)
+        except DecompressionLimitError as exc:
+            logger.warning(
+                "%s: skipped, decompression ratio limit exceeded (%s)",
+                source.path,
+                exc,
+            )
+            return None
         if source.file_type is FileType.GZIP:
             return self._gzip_header_time(source)
         return None
