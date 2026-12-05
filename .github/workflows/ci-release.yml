@@ -18,25 +18,35 @@ permissions:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up uv and Python 3.12
+      - name: Set up uv and Python ${{ matrix.python-version }}
         uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           enable-cache: true
 
       - name: Install dependencies
         run: uv sync --frozen
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Check formatting with ruff
+        run: uv run ruff format --check .
+
+      - name: Type-check with mypy
+        run: uv run mypy
 
       - name: Run pytest
         run: uv run pytest -v
@@ -80,7 +90,8 @@ jobs:
           --name ${{ matrix.binary_name }}
           --collect-submodules hachoir.parser
           --collect-submodules hachoir.metadata
-          touch_archive.py
+          --collect-submodules touch_archive
+          touch_archive/__main__.py
 
       - name: Smoke-test Linux binary and create checksum
         if: runner.os == 'Linux'

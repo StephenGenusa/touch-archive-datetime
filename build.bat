@@ -1,1 +1,1 @@
-pyinstaller --onefile --clean --name touch-archive --collect-submodules hachoir.parser --collect-submodules hachoir.metadata touch_archive.py --upx-exclude vcruntime140.dll
+pyinstaller --onefile --clean --name touch-archive --collect-submodules hachoir.parser --collect-submodules hachoir.metadata --collect-submodules touch_archive touch_archive/__main__.py --upx-exclude vcruntime140.dll

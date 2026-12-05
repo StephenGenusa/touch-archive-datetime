@@ -38,7 +38,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
-extend-exclude = ["legacy", "docs", ".superpowers"]
+extend-exclude = ["docs", ".superpowers"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "D", "UP", "B", "SIM", "ANN"]
