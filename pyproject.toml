@@ -1,6 +1,6 @@
 [project]
 name = "touch-archive"
-version = "2.0.0"
+version = "3.0.0"
 description = "Set archive and media file timestamps from internal file/metadata dates."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -17,16 +17,42 @@ dependencies = [
 ]
 
 [project.scripts]
-touch-archive = "touch_archive:cli"
+touch-archive = "touch_archive.cli:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.5",
+    "mypy>=1.10",
 ]
 
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-py-modules = ["touch_archive"]
+[tool.setuptools.packages.find]
+include = ["touch_archive*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+extend-exclude = ["legacy"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "D", "UP", "B", "SIM", "ANN"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "ANN"]
+
+[tool.mypy]
+strict = true
+files = ["touch_archive"]
+
+[[tool.mypy.overrides]]
+module = ["hachoir.*", "isoparser.*", "exifread.*", "rarfile.*", "backports.*", "dateutil.*"]
+ignore_missing_imports = true
