@@ -422,9 +422,11 @@ def test_huge_header_payload_rejected(
     assert peak < 80 * 1024 * 1024
 
 
-def test_gzip_crc_trailer_checked(
+def test_gzip_crc_trailer_error_is_corrupt(
     tmp_path: Path, comp_handler: CompressedStreamHandler
 ) -> None:
+    # Holds because a small member is decoded in one buffer fill, so the bad
+    # trailer surfaces while the tar is read. v2 behaved the same.
     data = bytearray(gzip.compress(canonical_tar()))
     data[-8] ^= 0xFF
     path = write_file(tmp_path, "c.tar.gz", bytes(data))

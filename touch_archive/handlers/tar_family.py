@@ -33,7 +33,6 @@ _CHECKSUM_FIELD: Final[slice] = slice(148, 156)
 _GEM_METADATA: Final[str] = "metadata.gz"
 _GEM_DATE: Final[re.Pattern[bytes]] = re.compile(rb"date:(.{0,50}?)\r?\n")
 _GZIP_MAGIC: Final[bytes] = b"\x1f\x8b"
-_DRAIN_CHUNK: Final[int] = 64 * 1024
 _PURE_PYTHON_TYPES: Final[frozenset[FileType]] = frozenset(
     {FileType.LZ4, FileType.LZIP, FileType.COMPRESS_Z}
 )
@@ -169,7 +168,10 @@ class TarHandler(StreamHandler):
     """Handler for TAR archives, plain or read from a decompressed stream.
 
     The archive is read in pure streaming mode (no seeks). When no member has
-    a usable mtime, a Ruby gem's ``metadata.gz`` date is used.
+    a usable mtime, a Ruby gem's ``metadata.gz`` date is used. Data after the
+    tar end-of-archive marker is not deliberately read; a decompression error
+    that surfaces while reading the archive, including a bad trailer on a small
+    stream, is still reported as corrupt.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.TAR})
@@ -227,8 +229,6 @@ class TarHandler(StreamHandler):
                         extracted = archive.extractfile(member)
                         if extracted is not None:
                             gem_meta = extracted.read()
-                while stream.read(_DRAIN_CHUNK):
-                    pass
         except (tarfile.TarError, EOFError, ValueError, OverflowError) as exc:
             raise CorruptArchiveError(f"bad TAR stream: {exc}") from exc
         newest = newest_valid(mtimes)
