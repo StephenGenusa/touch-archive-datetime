@@ -323,8 +323,8 @@ attribution or notice requirement; the sources are named here for provenance.
 ## 2. Runtime dependencies
 
 These packages are not stored in this repository. They are installed
-alongside `touch-archive`, and the standalone binary built by `build.bat` or
-the release workflow (PyInstaller) contains a copy of each, together with the
+alongside `touch-archive`, and the standalone binary built with PyInstaller
+(by the release workflow or locally) contains a copy of each, together with the
 Python interpreter and standard library (PSF-2.0). Versions are those resolved
 in `uv.lock` when this file was written; licences are as declared in each
 package's metadata.

@@ -225,7 +225,6 @@ A custom `HandlerRegistry` does not affect nested-stream dispatch: the content o
 
 ## Limitations
 
-- **DAR is not supported.**
 - **ZPAQ** reads only the journaling transaction dates (the time a transaction was added, not any file's own mtime), located by a heuristic scan for block markers. The parser was validated against files built from the format specification, not real samples. Streaming (non-journaling) ZPAQ archives yield no date.
 - **RAR:** the positive path (valid member dates) has no test fixture because no RAR writer was available; it relies on `rarfile` behaving as in 2.x.
 - **WARC** dates are record creation times written by the crawler, and the WARC parser was validated on hand-written fixtures only.
@@ -236,7 +235,6 @@ A custom `HandlerRegistry` does not affect nested-stream dispatch: the content o
 - **UDF:** offset-pinning edge cases were validated on synthetic fixtures; only one real hybrid image was available. Images using features not parsed return no date or the volume recording time.
 - **StuffIt** dates are stored in the creator's local time with no zone and are read as UTC, so they can be a few hours off. StuffIt 5 and classic layouts were checked by hand-decoding public samples, not against an independent reader.
 - **ACE, ALZ, ARC, ZOO** were checked against public sample files by hand-decoding the headers; no independent reader was available for ARC, ZOO or ALZ.
-- **Out of scope:** `.chm`, `.sitx`, `.vhdx`, `.vmdk`, `.qcow2`.
 
 ---
 
@@ -248,6 +246,22 @@ Run the test suite with `pytest`:
 uv run pytest
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
+
+### Building a standalone binary
+
+The release binaries are built by the GitHub workflow
+(`.github/workflows/ci-release.yml`) when a `v*` tag is pushed. To build one
+locally, run the same command from the project root. It is the same on Linux
+and Windows (PowerShell or `cmd`); PyInstaller does not cross-compile, so
+build on the platform you want the binary for.
+
+```bash
+uv sync
+uv run --with pyinstaller pyinstaller --onefile --clean --noconfirm --name touch-archive --collect-submodules hachoir.parser --collect-submodules hachoir.metadata --collect-submodules touch_archive --hidden-import send2trash --exclude-module setuptools --exclude-module pkg_resources --exclude-module _distutils_hack --exclude-module distutils touch_archive/__main__.py
+```
+
+The result is `dist/touch-archive` (Linux) or `dist\touch-archive.exe`
+(Windows). Only Linux x64 and Windows x64 are built and tested by CI.
 
 ---
 

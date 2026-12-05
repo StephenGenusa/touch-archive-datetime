@@ -1,1 +1,0 @@
-pyinstaller --onefile --clean --name touch-archive --collect-submodules hachoir.parser --collect-submodules hachoir.metadata --collect-submodules touch_archive --hidden-import send2trash --exclude-module setuptools --exclude-module pkg_resources --exclude-module _distutils_hack --exclude-module distutils touch_archive/__main__.py --upx-exclude vcruntime140.dll
