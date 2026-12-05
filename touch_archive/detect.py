@@ -25,6 +25,8 @@ _UDF_START: Final[int] = 32769
 _UDF_END: Final[int] = 49153
 _UDF_STEP: Final[int] = 2048
 _TRAILER_SIZE: Final[int] = 512
+_DMG_VERSION: Final[int] = 4
+_VHD_FORMAT_VERSION: Final[int] = 0x00010000
 _EOCD_MAGIC: Final[bytes] = b"PK\x05\x06"
 _EOCD_SIZE: Final[int] = 22
 _EOCD_SEARCH_BYTES: Final[int] = 65558
@@ -123,6 +125,14 @@ def _is_binary_cpio(head: bytes, _ext: str) -> bool:
     mode: int = struct.unpack_from(f"{endian}H", head, 6)[0]
     namesize: int = struct.unpack_from(f"{endian}H", head, 20)[0]
     return 1 <= namesize <= 4096 and (mode & 0o170000) != 0
+
+
+def _is_vhd_footer(head: bytes, _ext: str = "") -> bool:
+    """Return whether ``head`` starts with a VHD footer cookie and version."""
+    if len(head) < 16 or not head.startswith(b"conectix"):
+        return False
+    version: int = struct.unpack_from(">I", head, 12)[0]
+    return version == _VHD_FORMAT_VERSION
 
 
 def _is_squashfs(head: bytes, _ext: str) -> bool:
@@ -249,7 +259,7 @@ SIGNATURE_RULES: Final[tuple[SignatureRule, ...]] = (
     SignatureRule(FileType.ZOO, (b"ZOO ",), validator=_is_zoo),
     SignatureRule(FileType.SIT, validator=_is_sit),
     SignatureRule(FileType.LZH, validator=_is_lzh),
-    SignatureRule(FileType.VHD, (b"conectix",)),
+    SignatureRule(FileType.VHD, (b"conectix",), validator=_is_vhd_footer),
     SignatureRule(FileType.PDF, validator=_is_pdf),
     SignatureRule(FileType.IMAGE_EXIF, (b"\xff\xd8\xff",)),
     SignatureRule(FileType.IMAGE_EXIF, (b"II\x2a\x00", b"MM\x00\x2a")),
@@ -310,8 +320,14 @@ class FileTypeDetector:
         with path.open("rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             head = fh.read(self.HEADER_BYTES)
+            if not head:
+                return None
+            # Trailers win: a DMG or fixed VHD starts with arbitrary payload.
+            trailer = self._trailer_image(fh, size)
+            if trailer is not None:
+                return trailer
             found = self.sniff(head, ext=ext)
-            if found is not None or not head:
+            if found is not None:
                 return found
             return self._detect_with_seeks(fh, head, size)
 
@@ -322,7 +338,7 @@ class FileTypeDetector:
             return self._appimage(fh, head, size)
         if head.startswith(b"MZ") and size >= 64 and self._has_zip_eocd(fh, size):
             return FileType.ZIP_SFX
-        return self._optical(fh, size) or self._trailer_image(fh, size)
+        return self._optical(fh, size)
 
     @staticmethod
     def _read_at(fh: BinaryIO, offset: int, length: int) -> bytes:
@@ -345,12 +361,16 @@ class FileTypeDetector:
         return None
 
     def _trailer_image(self, fh: BinaryIO, size: int) -> FileType | None:
+        """Classify DMG (``koly``) and VHD footers from the last 512 bytes."""
         if size < _TRAILER_SIZE:
             return None
-        trailer = self._read_at(fh, size - _TRAILER_SIZE, _TRAILER_SIZE)
-        if trailer.startswith(b"koly") and trailer[4:8] == b"\x00\x00\x00\x04":
-            return FileType.DMG
-        if trailer.startswith(b"conectix"):
+        block = self._read_at(fh, size - _TRAILER_SIZE, _TRAILER_SIZE)
+        if block.startswith(b"koly") and len(block) >= 12:
+            version, header_size = struct.unpack_from(">II", block, 4)
+            if version == _DMG_VERSION and header_size == _TRAILER_SIZE:
+                return FileType.DMG
+        # 512-byte footer, or the 511-byte footer some old tools wrote.
+        if _is_vhd_footer(block) or _is_vhd_footer(block[1:]):
             return FileType.VHD
         return None
 

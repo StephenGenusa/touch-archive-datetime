@@ -1,5 +1,6 @@
 """Tests for header-based file-type detection."""
 
+import gzip
 import io
 import os
 import struct
@@ -40,6 +41,14 @@ def _tar() -> bytes:
 def _squash(magic: bytes = b"hsqs", major: int = 4) -> bytes:
     fmt = "<H" if magic == b"hsqs" else ">H"
     return magic + b"\x00" * 24 + struct.pack(fmt, major) + b"\x00" * 8
+
+
+def _vhd_footer(version: int = 0x00010000) -> bytes:
+    return b"conectix" + b"\x00\x00\x00\x02" + struct.pack(">I", version) + bytes(496)
+
+
+def _koly(version: int = 4, header_size: int = 512) -> bytes:
+    return b"koly" + struct.pack(">II", version, header_size) + bytes(500)
 
 
 def _arj() -> bytes:
@@ -114,7 +123,7 @@ MAGIC_CASES: list[tuple[FileType, bytes]] = [
     (FileType.IMAGE_EXIF, b"RIFF\x00\x00\x00\x00WEBPVP8 "),
     (FileType.IMAGE_EXIF, b"\x00\x00\x00\x18ftypheic" + b"\x00" * 8),
     (FileType.IOC, b'<?xml version="1.0"?><ioc xmlns="openioc">'),
-    (FileType.VHD, b"conectix" + b"\x00" * 504),
+    (FileType.VHD, _vhd_footer()),
 ]
 
 
@@ -191,17 +200,17 @@ def test_iso_wins_over_udf(tmp_path: Path) -> None:
 
 
 def test_vhd_footer(tmp_path: Path) -> None:
-    data = b"\x00" * 512 + b"conectix" + b"\x00" * 504
+    data = b"\x00" * 512 + _vhd_footer()
     assert _detect(tmp_path, data) is FileType.VHD
 
 
 def test_dmg_trailer(tmp_path: Path) -> None:
-    data = b"\x00" * 512 + b"koly" + struct.pack(">I", 4) + b"\x00" * 504
+    data = b"\x00" * 512 + _koly()
     assert _detect(tmp_path, data) is FileType.DMG
 
 
 def test_dmg_wrong_version(tmp_path: Path) -> None:
-    data = b"\x00" * 512 + b"koly" + struct.pack(">I", 3) + b"\x00" * 504
+    data = b"\x00" * 512 + _koly(version=3)
     assert _detect(tmp_path, data) is None
 
 
@@ -321,8 +330,8 @@ def test_sniff_ignores_seek_only_formats() -> None:
     udf = bytearray(40 * 1024)
     udf[32769:32774] = b"BEA01"
     udf[34817:34822] = b"NSR02"
-    vhd = b"\x00" * 512 + b"conectix" + b"\x00" * 504
-    dmg = b"\x00" * 512 + b"koly" + struct.pack(">I", 4) + b"\x00" * 504
+    vhd = b"\x00" * 512 + _vhd_footer()
+    dmg = b"\x00" * 512 + _koly()
     for buf in (bytes(iso), bytes(udf), vhd, dmg):
         assert FileTypeDetector().sniff(buf) is None
 
@@ -397,3 +406,59 @@ def test_unreadable_file(tmp_path: Path) -> None:
             FileTypeDetector().detect(path)
     finally:
         path.chmod(0o600)
+
+
+DATA = Path(__file__).parent / "data"
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in DATA.glob("*.dmg")))
+def test_real_dmg_fixtures(name: str) -> None:
+    assert FileTypeDetector().detect(DATA / name) is FileType.DMG
+
+
+def test_real_fixed_vhd(tmp_path: Path) -> None:
+    raw = gzip.decompress((DATA / "disk_fixed.vhd.gz").read_bytes())
+    assert _detect(tmp_path, raw, "disk.vhd") is FileType.VHD
+
+
+def test_real_dynamic_vhd() -> None:
+    assert FileTypeDetector().detect(DATA / "disk_dynamic.vhd") is FileType.VHD
+
+
+def test_dmg_trailer_beats_bzip2_header(tmp_path: Path) -> None:
+    data = b"BZh9" + b"\x01" * 2000 + _koly()
+    assert _detect(tmp_path, data) is FileType.DMG
+
+
+def test_bzip2_with_non_dmg_koly_tail(tmp_path: Path) -> None:
+    data = b"BZh9" + b"\x01" * 2000 + _koly(version=3)
+    assert _detect(tmp_path, data) is FileType.BZIP2
+    data = b"BZh9" + b"\x01" * 2000 + _koly(header_size=100)
+    assert _detect(tmp_path, data) is FileType.BZIP2
+
+
+def test_vhd_511_byte_footer(tmp_path: Path) -> None:
+    raw = gzip.decompress((DATA / "disk_fixed.vhd.gz").read_bytes())
+    assert _detect(tmp_path, raw[:-1], "disk.vhd") is FileType.VHD
+
+
+def test_vhd_footer_wrong_version(tmp_path: Path) -> None:
+    data = b"\x00" * 512 + _vhd_footer(version=2)
+    assert _detect(tmp_path, data) is None
+    assert _detect(tmp_path, _vhd_footer(version=2)) is None
+
+
+def test_fixed_vhd_wins_over_leading_magic(tmp_path: Path) -> None:
+    data = b"PK\x03\x04" + b"\x00" * 1000 + _vhd_footer()
+    assert _detect(tmp_path, data) is FileType.VHD
+
+
+@pytest.mark.parametrize("size", [1, 100, 511])
+def test_short_files_still_work(tmp_path: Path, size: int) -> None:
+    assert _detect(tmp_path, b"\x00" * size) is None
+    assert (
+        _detect(
+            tmp_path, b"\x1f\x8b" + b"\x00" * (size - 2) if size > 2 else b"\x1f\x8b"
+        )
+        is FileType.GZIP
+    )
