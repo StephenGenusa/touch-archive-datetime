@@ -4,10 +4,18 @@ Each handler walks the archive's headers with a ``BinaryReader`` and never
 decompresses member data. A clean end marker, or end of file exactly at an
 entry boundary, ends a walk normally; any other short read or bad structure
 raises ``CorruptArchiveError``, even after some entries were read.
+
+Volume boundaries: in the sequential formats (LZH, ARJ, ACE, ARC, classic
+StuffIt, ALZ), a member whose header parsed completely but whose data runs
+past the end of the file is taken as the end of a split archive's volume. The
+walk ends normally and keeps that member's date. The trade-off: a file
+truncated inside member data cannot be told apart from a first volume, so it
+is not reported as corrupt. A truncated header is always corrupt.
 """
 
 from __future__ import annotations
 
+import logging
 import struct
 from abc import abstractmethod
 from dataclasses import dataclass, field
@@ -23,6 +31,8 @@ from touch_archive.timestamps import (
     mac_hfs_to_timestamp,
     newest_valid,
 )
+
+logger: Final[logging.Logger] = logging.getLogger("touch_archive")
 
 
 @dataclass(slots=True)
@@ -78,6 +88,14 @@ class HeaderWalkHandler(ArchiveHandler):
         """
 
 
+def _past_eof(reader: BinaryReader, end: int) -> bool:
+    """Return whether member data ending at ``end`` runs past the file.
+
+    Callers treat this as a split-archive volume boundary and end the walk.
+    """
+    return end > reader.size
+
+
 def _unix_time(value: int) -> float | None:
     """Return Unix seconds as a float, or ``None`` for zero."""
     return float(value) if value else None
@@ -124,8 +142,15 @@ class LzhHandler(HeaderWalkHandler):
 
     Corrections to the spec, from the libarchive ``header0`` sample and its
     test (which asserts 86401 for every level): the level-0 ``U`` extension
-    and the exact position of the level-1 chain. A zero first byte is the
-    end marker.
+    and the exact position of the level-1 chain. A level-0 header may also
+    lack the CRC16 (``total == 22 + name length``; LArc ``-lzs-``/``-lz4-``/
+    ``-lz5-`` and early LHarc), as LHa for UNIX and libarchive accept. A zero
+    first byte is the end marker.
+
+    Volume boundary: if a member's header is complete but its data runs past
+    the end of the file, the walk ends normally with that member's date (the
+    first volume of a split archive). A file truncated inside member data is
+    therefore not reported as corrupt; a truncated header still is.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.LZH})
@@ -181,6 +206,8 @@ class LzhHandler(HeaderWalkHandler):
             else:
                 raise CorruptArchiveError(f"unknown LZH header level {level}")
             next_pos = pos + total + packed
+            if _past_eof(reader, next_pos):
+                break
             reader.advance_to(next_pos, current=pos)
             pos = next_pos
         return result
@@ -192,9 +219,9 @@ class LzhHandler(HeaderWalkHandler):
         """Return a level-0 entry time, preferring the LHa for UNIX extension."""
         reader.seek(pos)
         header = reader.read_exact(total)
-        if total < 24 or total < 24 + header[21]:
+        if total < 22 or total < 22 + header[21]:
             raise CorruptArchiveError(f"LZH level-0 header too short at {pos}")
-        ext = header[24 + header[21] :]
+        ext = header[24 + header[21] :]  # empty when there is no CRC16
         if len(ext) == 12 and ext[0] == ord("U"):
             return _unix_time(_u32le(ext, 2))
         return dos_u32_to_timestamp(stamp)
@@ -242,9 +269,15 @@ class ArjHandler(HeaderWalkHandler):
     only when no file header has a valid date.
 
     Correction to the spec, from ``arj`` 3.10 and its ``hello.arj`` output:
-    when the host OS is UNIX (2), or NeXT (8, by ARJ convention; no sample),
-    the time is Unix seconds, not DOS. 7-Zip decodes these as DOS and shows
-    wrong dates; ``arj v`` decodes them as Unix.
+    when the host OS is UNIX (2) the time is Unix seconds, not DOS. 7-Zip
+    decodes these as DOS and shows wrong dates; ``arj v`` decodes them as
+    Unix. NeXT (8) is treated the same by ARJ convention; this is unverified
+    against a sample.
+
+    Volume boundary: if a member's header is complete but its data runs past
+    the end of the file, the walk ends normally with that member's date (the
+    first volume of a split archive). A file truncated inside member data is
+    therefore not reported as corrupt; a truncated header still is.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.ARJ})
@@ -279,7 +312,10 @@ class ArjHandler(HeaderWalkHandler):
             if len(basic) < 16:
                 raise CorruptArchiveError("ARJ file header too short")
             result.entries.append(self._time(basic[3], _u32le(basic, 8)))
-            reader.skip(_u32le(basic, 12))
+            packed = _u32le(basic, 12)
+            if _past_eof(reader, reader.tell() + packed):
+                break
+            reader.skip(packed)
         return result
 
     @staticmethod
@@ -331,6 +367,11 @@ class AceHandler(HeaderWalkHandler):
     Corrections to the spec, from ``acefile``'s parser: type 2 is a recovery
     record, not a file; type 3 is a 64-bit file header with 8-byte sizes.
     A ``head_size`` below 3 cannot hold type and flags and is corrupt.
+
+    Volume boundary: if a member's header is complete but its data runs past
+    the end of the file, the walk ends normally with that member's date (the
+    first volume of a split archive). A file truncated inside member data is
+    therefore not reported as corrupt; a truncated header still is.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.ACE})
@@ -377,6 +418,8 @@ class AceHandler(HeaderWalkHandler):
                     raise CorruptArchiveError(f"ACE file header too short at {pos}")
                 result.entries.append(dos_u32_to_timestamp(_u32le(body, time_at)))
             next_pos = pos + 4 + head_size + add_size
+            if _past_eof(reader, next_pos):
+                break
             reader.advance_to(next_pos, current=pos)
             pos = next_pos
         return result
@@ -395,6 +438,11 @@ class ArcHandler(HeaderWalkHandler):
     size for 29 bytes. Method 0 ends the archive. Confirmed against the
     unblob ``fruits.arc``/``fruits.old.arc`` samples and the unarc-rs field
     list; no correction to the spec.
+
+    Volume boundary: if a member's header is complete but its data runs past
+    the end of the file, the walk ends normally with that member's date (the
+    first volume of a split archive). A file truncated inside member data is
+    therefore not reported as corrupt; a truncated header still is.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.ARC})
@@ -428,6 +476,8 @@ class ArcHandler(HeaderWalkHandler):
             size, date, clock = struct.unpack_from("<IHH", header, 15)
             result.entries.append(dos_datetime_to_timestamp(date, clock))
             next_pos = pos + header_size + size
+            if _past_eof(reader, next_pos):
+                break
             reader.advance_to(next_pos, current=pos)
             pos = next_pos
         return result
@@ -449,7 +499,8 @@ class ZooHandler(HeaderWalkHandler):
     A repeated offset is a cycle and is corrupt.
 
     Corrections to the spec, from unarc-rs: the short dummy end entry and
-    the ``zoo_start + zoo_minus == 0`` consistency check.
+    the ``zoo_start + zoo_minus == 0`` consistency check. A mismatch is only
+    logged at debug level, as the reference ``zoo`` tool only warns.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.ZOO})
@@ -469,8 +520,10 @@ class ZooHandler(HeaderWalkHandler):
         result = ScanResult()
         header = reader.read_exact(32)
         tag, start, minus = struct.unpack_from("<IIi", header, 20)
-        if tag != _ZOO_TAG or start + minus != 0:
+        if tag != _ZOO_TAG:
             raise CorruptArchiveError("bad ZOO archive header")
+        if start + minus != 0:
+            logger.debug("ZOO zoo_start %d and zoo_minus %d disagree", start, minus)
         visited: set[int] = set()
         pos = start
         for _ in range(MAX_ARCHIVE_ENTRIES):
@@ -498,7 +551,8 @@ _SIT_FOLDER_MASK: Final[int] = 0x6F
 _SIT_FOLDER_MARKERS: Final[frozenset[int]] = frozenset({0x20, 0x21})
 _SIT5_ENTRY_ID: Final[int] = 0xA5A5A5A5
 _SIT5_DIRECTORY: Final[int] = 0x40
-_SIT5_NO_CHILD: Final[frozenset[int]] = frozenset({0, 0xFFFFFFFF})
+_SIT5_FOLDER_END: Final[int] = 0xFFFFFFFF
+_SIT5_NO_CHILD: Final[frozenset[int]] = frozenset({0, _SIT5_FOLDER_END})
 
 
 def _mac_date(modified: int, created: int) -> float | None:
@@ -531,8 +585,15 @@ class StuffItHandler(HeaderWalkHandler):
     ``u32be`` at 10 and 14, previous, next and parent offsets at 18, 22 and
     26, and for a folder the first-child offset ``u32be`` at 34
     (``0xFFFFFFFF`` marks the folder-end pseudo-entry that follows each
-    folder's last child). Sibling and child links are walked with a visited
-    set; a repeated offset is a cycle and is corrupt.
+    folder's last child; its ``next`` is not followed, since it can repeat
+    the folder's own ``next``). Sibling and child links are walked with a
+    visited set; a repeated offset is a cycle and is corrupt.
+
+    Classic volume boundary: if an entry's header is complete but its fork
+    data runs past the end of the file, the walk ends normally with that
+    entry's date. A file truncated inside fork data is therefore not reported
+    as corrupt; a truncated header still is. StuffIt 5 walks offsets, so it
+    has no such rule.
 
     Corrections to the spec: the first-child offset is at 34, not 46 (46
     holds the child count); the first entry offset is read at 94 (the spec's
@@ -564,12 +625,10 @@ class StuffItHandler(HeaderWalkHandler):
         if len(head) < 22 or head[10:14] != _SIT_CLASSIC_SIG2:
             raise CorruptArchiveError("bad StuffIt header")
         total = _u32be(head, 6)
-        if total > reader.size:
-            raise CorruptArchiveError("StuffIt archive truncated")
         result = ScanResult()
         pos = 22
         for _ in range(MAX_ARCHIVE_ENTRIES):
-            if pos + _SIT_ENTRY_SIZE > total:
+            if pos + _SIT_ENTRY_SIZE > total or pos == reader.size:
                 break
             reader.seek(pos)
             entry = reader.read_exact(_SIT_ENTRY_SIZE)
@@ -582,6 +641,8 @@ class StuffItHandler(HeaderWalkHandler):
                 next_pos += rsrc + data
             if next_pos > total:
                 raise CorruptArchiveError(f"StuffIt entry overruns archive at {pos}")
+            if _past_eof(reader, next_pos):
+                break
             reader.advance_to(next_pos, current=pos)
             pos = next_pos
         return result
@@ -608,10 +669,11 @@ class StuffItHandler(HeaderWalkHandler):
             created, modified = struct.unpack_from(">II", entry, 10)
             result.entries.append(_mac_date(modified, created))
             next_pos = _u32be(entry, 22)
-            if next_pos:
-                pending.append(next_pos)
             child = _u32be(entry, 34)
-            if entry[9] & _SIT5_DIRECTORY and child not in _SIT5_NO_CHILD:
+            is_folder = bool(entry[9] & _SIT5_DIRECTORY)
+            if next_pos and not (is_folder and child == _SIT5_FOLDER_END):
+                pending.append(next_pos)
+            if is_folder and child not in _SIT5_NO_CHILD:
                 pending.append(child)
         return result
 
@@ -643,6 +705,11 @@ class AlzHandler(HeaderWalkHandler):
     ``dir_tree.alz`` sample: a width-0 entry has no method, CRC or size
     fields at all; the encryption header comes after the name and is not
     counted in the compressed size.
+
+    Volume boundary: if a member's header is complete but its data runs past
+    the end of the file, the walk ends normally with that member's date (the
+    first volume of a split archive). A file truncated inside member data is
+    therefore not reported as corrupt; a truncated header still is.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.ALZ})
@@ -674,12 +741,16 @@ class AlzHandler(HeaderWalkHandler):
                 break
             if signature != _ALZ_ENTRY:
                 raise CorruptArchiveError(f"bad ALZ record at {reader.tell() - 4}")
-            result.entries.append(self._read_entry(reader))
+            stamp, packed = self._read_entry(reader)
+            result.entries.append(stamp)
+            if _past_eof(reader, reader.tell() + packed):
+                break
+            reader.skip(packed)
         return result
 
     @staticmethod
-    def _read_entry(reader: BinaryReader) -> float | None:
-        """Read one local file header, skip its data and return its time."""
+    def _read_entry(reader: BinaryReader) -> tuple[float | None, int]:
+        """Read one local file header; return its time and data length."""
         name_length, _attr, stamp, descriptor, _unknown = reader.unpack("<HBIBB")
         width = _ALZ_WIDTHS.get(descriptor & 0xF0)
         if width is None or name_length == 0:
@@ -692,5 +763,4 @@ class AlzHandler(HeaderWalkHandler):
         reader.skip(name_length)
         if descriptor & _ALZ_ENCRYPTED:
             reader.skip(_ALZ_CRYPT_HEADER)
-        reader.skip(packed)
-        return dos_u32_to_timestamp(stamp)
+        return dos_u32_to_timestamp(stamp), packed
