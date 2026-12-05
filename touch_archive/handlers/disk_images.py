@@ -36,6 +36,7 @@ from isoparser import iso as iso_module
 from isoparser import source as iso_source
 
 from touch_archive.binary import BinaryReader
+from touch_archive.detect import SQUASHFS_MAGICS
 from touch_archive.errors import CorruptArchiveError
 from touch_archive.handlers._udf import UdfVolume
 from touch_archive.handlers.base import REGISTRY, ArchiveHandler
@@ -249,6 +250,8 @@ class SquashFsHandler(ArchiveHandler):
     The superblock ``modification_time`` (u32 at 8) is the result. For an
     AppImage the superblock follows the ELF section header table; failing
     that, the first 1 MiB is scanned for ``hsqs`` with major version 4.
+    Only ``hsqs``/``sqsh`` major 4 is parsed; older majors (1-3) and vendor
+    magics (``shsq``, ``qshs``, ``hsqt``, ``tqsh``, ``sqlz``) return ``None``.
     Fixture: ``disk_squashfs.squashfs`` (``mksquashfs``; ``unsquashfs -s``).
     """
 
@@ -256,6 +259,7 @@ class SquashFsHandler(ArchiveHandler):
 
     _SUPERBLOCK: ClassVar[int] = 96
     _SCAN_BYTES: ClassVar[int] = 1024 * 1024
+    _PARSED_MAGICS: ClassVar[dict[bytes, str]] = {b"hsqs": "<", b"sqsh": ">"}
 
     def newest_timestamp(self, source: ArchiveSource) -> float | None:
         """Return the superblock modification time.
@@ -264,7 +268,8 @@ class SquashFsHandler(ArchiveHandler):
             source: The detected image.
 
         Returns:
-            POSIX seconds, or ``None`` for major versions other than 4.
+            POSIX seconds, or ``None`` for major versions other than 4 and
+            for vendor magics that are recognised but not parsed.
 
         Raises:
             CorruptArchiveError: If the superblock is bad or truncated.
@@ -275,19 +280,19 @@ class SquashFsHandler(ArchiveHandler):
             offset = (
                 self._appimage_offset(reader, head) if head[:4] == b"\x7fELF" else 0
             )
-            if offset + self._SUPERBLOCK > reader.size:
-                raise CorruptArchiveError("SquashFS superblock truncated")
             reader.seek(offset)
-            sb = reader.read_exact(self._SUPERBLOCK)
-        if sb[:4] == b"hsqs":
-            end = "<"
-        elif sb[:4] == b"sqsh":
-            end = ">"
-        else:
+            sb = reader.read_exact(min(self._SUPERBLOCK, max(reader.size - offset, 0)))
+        if sb[:4] not in SQUASHFS_MAGICS:
             raise CorruptArchiveError("bad SquashFS magic")
+        if sb[:4] not in self._PARSED_MAGICS or len(sb) < 30:
+            logger.debug("SquashFS variant %r not supported: %s", sb[:4], source.path)
+            return None
+        end = self._PARSED_MAGICS[sb[:4]]
         major: int = struct.unpack_from(f"{end}H", sb, 28)[0]
         if major != 4:
             return None
+        if len(sb) < self._SUPERBLOCK:
+            raise CorruptArchiveError("SquashFS superblock truncated")
         mtime, block_size = struct.unpack_from(f"{end}II", sb, 8)
         block_log: int = struct.unpack_from(f"{end}H", sb, 22)[0]
         bytes_used: int = struct.unpack_from(f"{end}Q", sb, 40)[0]

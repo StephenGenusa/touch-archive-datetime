@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 import zipfile
 from datetime import datetime
 from itertools import islice
-from typing import ClassVar
+from typing import ClassVar, Final
 
 from touch_archive.binary import BinaryReader
 from touch_archive.errors import CorruptArchiveError
 from touch_archive.handlers.base import REGISTRY, ArchiveHandler
 from touch_archive.models import MAX_ARCHIVE_ENTRIES, ArchiveSource, FileType
 from touch_archive.timestamps import datetime_to_timestamp, newest_valid
+
+logger: Final[logging.Logger] = logging.getLogger("touch_archive")
 
 _CRX_MAGIC = b"Cr24"
 _ZIP_LOCAL_MAGIC = b"PK"
@@ -36,15 +39,19 @@ def _member_timestamp(date_time: tuple[int, int, int, int, int, int]) -> float |
 class ZipScanningHandler(ArchiveHandler):
     """Shared member scanning for handlers backed by ``zipfile``."""
 
-    def _validate_prefix(self, source: ArchiveSource) -> None:
+    def _validate_prefix(self, source: ArchiveSource) -> bool:
         """Validate any non-ZIP prefix before opening the archive.
 
         Args:
             source: The detected archive.
 
+        Returns:
+            ``False`` if the prefix is valid but unsupported, else ``True``.
+
         Raises:
             CorruptArchiveError: If the prefix is invalid.
         """
+        return True
 
     def _scan(self, source: ArchiveSource) -> float | None:
         """Return the newest valid member time of the ZIP in ``source``.
@@ -59,7 +66,8 @@ class ZipScanningHandler(ArchiveHandler):
             CorruptArchiveError: If the ZIP structure is unreadable.
             OSError: If the file cannot be read.
         """
-        self._validate_prefix(source)
+        if not self._validate_prefix(source):
+            return None
         try:
             with zipfile.ZipFile(source.path, "r") as archive:
                 members = islice(archive.infolist(), MAX_ARCHIVE_ENTRIES)
@@ -100,15 +108,21 @@ class ZipHandler(ZipScanningHandler):
 
 @REGISTRY.register
 class CrxHandler(ZipScanningHandler):
-    """Handler for Chrome extensions (CRX2 and CRX3 headers before a ZIP)."""
+    """Handler for Chrome extensions (CRX2 and CRX3 headers before a ZIP).
+
+    Any other CRX version is valid but unsupported and returns ``None``.
+    """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.CRX})
 
-    def _validate_prefix(self, source: ArchiveSource) -> None:
+    def _validate_prefix(self, source: ArchiveSource) -> bool:
         """Check the CRX header and that a ZIP starts where it says.
 
         Args:
             source: The detected archive.
+
+        Returns:
+            ``False`` for a CRX version other than 2 or 3 (unsupported).
 
         Raises:
             CorruptArchiveError: If the header is invalid or inconsistent.
@@ -124,12 +138,14 @@ class CrxHandler(ZipScanningHandler):
                 (header_size,) = reader.unpack("<I")
                 start = 12 + header_size
             else:
-                raise CorruptArchiveError(f"unsupported CRX version {version}")
+                logger.debug("Unsupported CRX version %d: %s", version, source.path)
+                return False
             if start + len(_ZIP_LOCAL_MAGIC) > reader.size:
                 raise CorruptArchiveError("CRX header exceeds file size")
             reader.seek(start)
             if reader.read_exact(len(_ZIP_LOCAL_MAGIC)) != _ZIP_LOCAL_MAGIC:
                 raise CorruptArchiveError("no ZIP after CRX header")
+        return True
 
 
 @REGISTRY.register

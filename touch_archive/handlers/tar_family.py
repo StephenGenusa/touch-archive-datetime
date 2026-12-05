@@ -175,6 +175,7 @@ class TarHandler(StreamHandler):
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.TAR})
+    stream_priority: ClassVar[int] = 100
 
     def matches_stream(self, head: bytes) -> bool:
         """Return whether ``head`` is a TAR header block.

@@ -1,4 +1,4 @@
-"""Media and document handlers: PDF, EXIF images, OpenIOC and hachoir fallback.
+"""Media and document handlers: PDF, EXIF images, OpenIOC, OLE2 and hachoir fallback.
 
 These are documents rather than archives, so a parse failure yields ``None``
 and is never reported as a corrupt archive.
@@ -307,6 +307,31 @@ class IocHandler(ArchiveHandler):
                 text = found.group(1).decode("utf-8", errors="replace")
                 candidates.append(parse_iso_datetime(text))
         return newest_valid(candidates)
+
+
+@REGISTRY.register
+class Ole2Handler(ArchiveHandler):
+    """Handler for OLE2 compound files (legacy Office, MSI, encrypted OOXML).
+
+    A password-protected ``.docx``/``.xlsx``/``.pptx`` (or ODF) is stored as an
+    OLE2 container rather than a ZIP. Nothing is parsed here: the result is
+    always ``None`` and the scanner passes the file to the hachoir fallback,
+    exactly as for an unrecognised file, so it is never reported corrupt.
+    """
+
+    file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.OLE2})
+    hachoir_fallback: ClassVar[bool] = True
+
+    def newest_timestamp(self, source: ArchiveSource) -> float | None:
+        """Return ``None``; the hachoir fallback handles OLE2 metadata.
+
+        Args:
+            source: The detected compound file.
+
+        Returns:
+            Always ``None``.
+        """
+        return None
 
 
 class HachoirExtractor:

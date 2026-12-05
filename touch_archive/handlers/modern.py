@@ -137,6 +137,7 @@ class RarHandler(ArchiveHandler):
 
 
 _WARC_LINE_CAP: Final[int] = 64 * 1024
+_WARC_VERSION_LINE: Final[re.Pattern[bytes]] = re.compile(rb"WARC/\d+\.\d+\r?\n")
 _WARC_HEADER_CAP: Final[int] = 1024 * 1024
 _WARC_SKIP_CHUNK: Final[int] = 64 * 1024
 _WARC_LENGTH: Final[re.Pattern[bytes]] = re.compile(rb"[0-9]{1,19}")
@@ -181,14 +182,18 @@ class WarcHandler(StreamHandler):
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.WARC})
+    stream_priority: ClassVar[int] = 10
 
     def matches_stream(self, head: bytes) -> bool:
-        """Return whether ``head`` starts a WARC record.
+        """Return whether ``head`` starts with a WARC version line.
+
+        ``WARC/<digits>.<digits>`` must be followed by CRLF (or LF), so a TAR
+        whose first member is a directory named ``WARC/`` does not match.
 
         Args:
             head: The first 512 bytes of the stream.
         """
-        return head.startswith(b"WARC/")
+        return _WARC_VERSION_LINE.match(head) is not None
 
     def newest_timestamp(self, source: ArchiveSource) -> float | None:
         """Return the newest ``WARC-Date`` in the file.

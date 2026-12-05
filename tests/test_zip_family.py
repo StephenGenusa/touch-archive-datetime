@@ -185,11 +185,10 @@ def test_crx3(tmp_path: Path) -> None:
     assert result == NEW_LOCAL
 
 
-def test_crx_bad_version(tmp_path: Path) -> None:
-    """An unknown CRX version is corrupt."""
+def test_crx_unknown_version_is_none(tmp_path: Path) -> None:
+    """An unknown CRX version is valid but unsupported: ``None``."""
     data = b"Cr24" + struct.pack("<II", 9, 4) + b"hhhh" + canonical_zip()
-    with pytest.raises(CorruptArchiveError):
-        run(CrxHandler(), FileType.CRX, tmp_path, data)
+    assert run(CrxHandler(), FileType.CRX, tmp_path, data) is None
 
 
 def test_crx_header_past_end(tmp_path: Path) -> None:

@@ -37,7 +37,15 @@ class ArchiveHandler(ABC):
 
 
 class StreamHandler(ArchiveHandler):
-    """Handler for stream compressors that can also read nested streams."""
+    """Handler for stream compressors that can also read nested streams.
+
+    Attributes:
+        stream_priority: Dispatch order for nested streams; higher is tried
+            first. Strong, structural matches (a TAR header) rank above loose
+            text-prefix matches (a WARC version line).
+    """
+
+    stream_priority: ClassVar[int] = 0
 
     @abstractmethod
     def matches_stream(self, head: bytes) -> bool:
@@ -100,6 +108,8 @@ class HandlerRegistry:
             self._by_type[file_type] = instance
         if isinstance(instance, StreamHandler):
             self._stream_handlers.append(instance)
+            # Stable sort: equal priorities keep registration order.
+            self._stream_handlers.sort(key=lambda h: h.stream_priority, reverse=True)
         return handler_cls
 
     def get(self, file_type: FileType) -> ArchiveHandler | None:
@@ -111,7 +121,10 @@ class HandlerRegistry:
         return self._by_type.get(file_type)
 
     def find_stream_handler(self, head: bytes) -> StreamHandler | None:
-        """Return the first stream handler matching ``head``.
+        """Return the highest-priority stream handler matching ``head``.
+
+        Handlers are tried in descending ``stream_priority`` order, so the
+        result does not depend on import order.
 
         Args:
             head: The first 512 bytes of a stream.

@@ -841,7 +841,14 @@ def test_xar_huge_toc_uncompressed_len(xar: XarHandler, tmp_path: Path) -> None:
     comp = zlib.compress(xar_toc())
     data = struct.pack(">4sHHQQI", b"xar!", 28, 1, len(comp), 2**60, 0) + comp
     path = write_file(tmp_path, "u.xar", data)
-    assert peak_of(xar, path, FileType.XAR) < PEAK_LIMIT
+    # The TOC fits in the file: an absurd declared size is a limit, not corrupt.
+    tracemalloc.start()
+    try:
+        assert xar.newest_timestamp(make_source(path, FileType.XAR)) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < PEAK_LIMIT
 
 
 def test_xar_zlib_bomb(xar: XarHandler, tmp_path: Path) -> None:
@@ -868,8 +875,8 @@ def test_xar_toc_exactly_at_cap_is_not_a_bomb(
     assert xar.newest_timestamp(make_source(path, FileType.XAR)) == NEW_TS
     toc += b" "
     path = write_file(tmp_path, "cap2.xar", build_xar(toc))
-    with pytest.raises(CorruptArchiveError):
-        xar.newest_timestamp(make_source(path, FileType.XAR))
+    # Over the cap but within the file: a size limit, not corruption.
+    assert xar.newest_timestamp(make_source(path, FileType.XAR)) is None
 
 
 def test_xar_entity_expansion_rejected(xar: XarHandler, tmp_path: Path) -> None:

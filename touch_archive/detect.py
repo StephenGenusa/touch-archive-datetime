@@ -38,7 +38,21 @@ _LZH_RE: Final[re.Pattern[bytes]] = re.compile(rb"-(?:lh[0-7d]|lz[s45]|pm[0-2])-
 _SIT_PREFIXES: Final[tuple[bytes, ...]] = (
     b"SIT!", b"ST46", b"ST50", b"ST60", b"ST65", b"STin", b"STi2", b"STi3", b"STi4",
 )  # fmt: skip
-_LZMA_EXTENSIONS: Final[frozenset[str]] = frozenset({".tar.lzma", ".tlz"})
+_LZMA_EXTENSIONS: Final[frozenset[str]] = frozenset({".tar.lzma", ".tlz", ".cpio.lzma"})
+# SquashFS superblock magics: little-endian ``hsqs`` and big-endian ``sqsh``
+# (mainline), plus vendor LZMA variants. The value is the byte order of the
+# version field; ``None`` means either order is accepted.
+SQUASHFS_MAGICS: Final[dict[bytes, str | None]] = {
+    b"hsqs": "<",
+    b"sqsh": ">",
+    b"shsq": "<",
+    b"qshs": ">",
+    b"hsqt": "<",
+    b"tqsh": ">",
+    b"sqlz": None,
+}
+_SQUASHFS_MAJORS: Final[range] = range(1, 5)
+OLE2_MAGIC: Final[bytes] = bytes.fromhex("D0CF11E0A1B11AE1")
 
 Validator = Callable[[bytes, str], bool]
 
@@ -136,11 +150,14 @@ def _is_vhd_footer(head: bytes, _ext: str = "") -> bool:
 
 
 def _is_squashfs(head: bytes, _ext: str) -> bool:
-    if len(head) < 30:
+    """Accept a SquashFS magic followed by a plausible major version (1-4)."""
+    if len(head) < 30 or head[:4] not in SQUASHFS_MAGICS:
         return False
-    fmt = "<H" if head[:4] == b"hsqs" else ">H"
-    version: int = struct.unpack_from(fmt, head, 28)[0]
-    return version == 4
+    order = SQUASHFS_MAGICS[head[:4]]
+    orders = (order,) if order is not None else ("<", ">")
+    return any(
+        struct.unpack_from(f"{end}H", head, 28)[0] in _SQUASHFS_MAJORS for end in orders
+    )
 
 
 def _is_arj(head: bytes, _ext: str) -> bool:
@@ -243,14 +260,14 @@ SIGNATURE_RULES: Final[tuple[SignatureRule, ...]] = (
     SignatureRule(FileType.LZ4, (b"\x04\x22\x4d\x18",)),
     SignatureRule(FileType.COMPRESS_Z, (b"\x1f\x9d",), validator=_is_compress_z),
     SignatureRule(FileType.TAR, validator=_is_tar),
-    SignatureRule(FileType.CAB, (b"MSCF\x00\x00\x00\x00",)),
+    SignatureRule(FileType.CAB, (b"MSCF\x00\x00\x00\x00", b"ISc(")),
     SignatureRule(FileType.AR, (b"!<arch>\n",)),
     SignatureRule(FileType.RPM, (b"\xed\xab\xee\xdb",)),
     SignatureRule(FileType.XAR, (b"xar!",), validator=_is_xar),
     SignatureRule(FileType.CPIO, (b"070701", b"070702", b"070707")),
     SignatureRule(FileType.CPIO, (b"\xc7\x71", b"\x71\xc7"), validator=_is_binary_cpio),
     SignatureRule(FileType.WIM, (b"MSWIM\x00\x00\x00", b"WLPWM\x00\x00\x00")),
-    SignatureRule(FileType.SQUASHFS, (b"hsqs", b"sqsh"), validator=_is_squashfs),
+    SignatureRule(FileType.SQUASHFS, tuple(SQUASHFS_MAGICS), validator=_is_squashfs),
     SignatureRule(FileType.ZPAQ, (b"7kSt", b"zPQ")),
     SignatureRule(FileType.WARC, (b"WARC/",)),
     SignatureRule(FileType.ACE, (b"**ACE**",), offset=7),
@@ -260,6 +277,7 @@ SIGNATURE_RULES: Final[tuple[SignatureRule, ...]] = (
     SignatureRule(FileType.SIT, validator=_is_sit),
     SignatureRule(FileType.LZH, validator=_is_lzh),
     SignatureRule(FileType.VHD, (b"conectix",), validator=_is_vhd_footer),
+    SignatureRule(FileType.OLE2, (OLE2_MAGIC,)),
     SignatureRule(FileType.PDF, validator=_is_pdf),
     SignatureRule(FileType.IMAGE_EXIF, (b"\xff\xd8\xff",)),
     SignatureRule(FileType.IMAGE_EXIF, (b"II\x2a\x00", b"MM\x00\x2a")),

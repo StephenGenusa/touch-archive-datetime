@@ -13,6 +13,10 @@ DEFAULT_LOG_FILENAME: Final[str] = "file_errors.txt"
 MAX_HEADER_ALLOC_BYTES: Final[int] = 64 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES: Final[int] = 500_000
 MAX_PURE_PYTHON_STREAM_BYTES: Final[int] = 256 * 1024 * 1024
+# Decompression stops once the output exceeds both of these: the floor and the
+# ratio times the compressed size. The file is then skipped, never flagged.
+MAX_DECOMPRESSION_RATIO: Final[int] = 1000
+DECOMPRESSION_RATIO_FLOOR_BYTES: Final[int] = 1 << 30
 
 
 class FileType(Enum):
@@ -56,6 +60,7 @@ class FileType(Enum):
     PDF = auto()
     IMAGE_EXIF = auto()
     IOC = auto()
+    OLE2 = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,15 +198,22 @@ FLAGGABLE_EXTENSIONS: Final[frozenset[str]] = (
             ".cab", ".deb", ".rpm", ".cpio", ".cpio.gz", ".cpio.bz2",
             ".cpio.xz", ".cpio.zst", ".cpio.lzma", ".cpio.lz4", ".xar",
             ".xip", ".lzh", ".lha", ".arj", ".ace", ".cba", ".zoo", ".alz",
-            ".warc", ".warc.gz", ".zpaq", ".squashfs", ".wim", ".swm",
+            ".warc", ".warc.gz", ".squashfs", ".wim", ".swm",
         }
     )
 )  # fmt: skip
 
-# Every archive extension, used by --delete-empty. Excludes .exe and .appimage.
+# Every archive extension. Excludes .exe and .appimage. ``.zpaq`` is not
+# flaggable: an encrypted ZPAQ archive has no magic to recognise.
 KNOWN_ARCHIVE_EXTENSIONS: Final[frozenset[str]] = FLAGGABLE_EXTENSIONS | frozenset(
     {
         ".a", ".ar", ".pkg", ".arc", ".sit", ".iso", ".udf", ".sfs", ".snap",
-        ".esd", ".vhd", ".dmg",
+        ".esd", ".vhd", ".dmg", ".zpaq",
     }
 )  # fmt: skip
+
+# Zero-byte files deleted by --delete-empty. Extensions also used by
+# non-archive files (.a, .pkg, .arc, .vhd, ...) are left alone.
+EMPTY_DELETABLE_EXTENSIONS: Final[frozenset[str]] = FLAGGABLE_EXTENSIONS | frozenset(
+    {".iso", ".dmg"}
+)

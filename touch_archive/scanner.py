@@ -17,8 +17,8 @@ from touch_archive.detect import FileTypeDetector, split_extension
 from touch_archive.errors import CorruptArchiveError
 from touch_archive.handlers.base import REGISTRY, HandlerRegistry
 from touch_archive.models import (
+    EMPTY_DELETABLE_EXTENSIONS,
     FLAGGABLE_EXTENSIONS,
-    KNOWN_ARCHIVE_EXTENSIONS,
     ArchiveSource,
     FileType,
     TouchConfig,
@@ -188,8 +188,12 @@ class Scanner:
             return None
 
     def _handle_empty(self, path: Path, ext: str, stats: TouchStats) -> None:
-        """Delete (or count, in dry-run) an empty archive file if enabled."""
-        if ext not in KNOWN_ARCHIVE_EXTENSIONS or not self._config.delete_empty_files:
+        """Delete (or count, in dry-run) an empty archive file if enabled.
+
+        Only ``EMPTY_DELETABLE_EXTENSIONS`` qualify: extensions shared with
+        non-archive files (``.a``, ``.pkg``, ``.arc``, ``.vhd`` ...) do not.
+        """
+        if ext not in EMPTY_DELETABLE_EXTENSIONS or not self._config.delete_empty_files:
             return
         if self._config.dry_run:
             logger.info("  [dry-run] Would delete empty archive: %s", path)

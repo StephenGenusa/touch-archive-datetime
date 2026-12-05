@@ -89,9 +89,15 @@ class CabHandler(ArchiveHandler):
     (BSD licence), verified with ``cabextract -l``. The ``CFHEADER`` is
     ``<4sIIIIIBBHHHHH``; ``coffFiles`` is an absolute offset, so the optional
     reserve fields (flag ``0x0004``) never need parsing.
+
+    InstallShield cabinets (``ISc(`` magic, e.g. ``data1.cab``) are a different,
+    undocumented format sharing the extension: they are detected as CAB so they
+    are never reported corrupt, and return ``None`` (valid, unsupported).
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.CAB})
+
+    _INSTALLSHIELD_MAGIC: ClassVar[bytes] = b"ISc("
 
     _HEADER: ClassVar[str] = "<4sIIIIIBBHHHHH"
     _FILE: ClassVar[str] = "<IIHHHH"
@@ -104,13 +110,19 @@ class CabHandler(ArchiveHandler):
             source: The detected archive.
 
         Returns:
-            POSIX seconds, or ``None`` if no entry has a valid date.
+            POSIX seconds, or ``None`` if no entry has a valid date or the
+            file is an InstallShield cabinet.
 
         Raises:
             CorruptArchiveError: If the structure is bad or truncated.
             OSError: If the file cannot be read.
         """
         with BinaryReader.open(source.path) as reader:
+            magic = reader.read_exact(min(4, reader.size))
+            if magic == self._INSTALLSHIELD_MAGIC:
+                logger.debug("InstallShield cabinet not supported: %s", source.path)
+                return None
+            reader.seek(0)
             fields = reader.unpack(self._HEADER)
             if fields[0] != b"MSCF":
                 raise CorruptArchiveError("bad CAB signature")
@@ -389,10 +401,16 @@ class RpmHandler(ArchiveHandler):
             if reader.read_exact(4) != b"\xed\xab\xee\xdb":
                 raise CorruptArchiveError("bad RPM lead")
             reader.seek(self._LEAD_SIZE)
-            nindex, hsize = self._header_dimensions(reader)
+            dimensions = self._header_dimensions(reader, source)
+            if dimensions is None:
+                return None
+            nindex, hsize = dimensions
             reader.skip(16 * nindex + hsize)
             reader.seek(reader.tell() + (-reader.tell() % 8))
-            nindex, hsize = self._header_dimensions(reader)
+            dimensions = self._header_dimensions(reader, source)
+            if dimensions is None:
+                return None
+            nindex, hsize = dimensions
             index = reader.read_exact(16 * nindex)
             store = memoryview(reader.read_exact(hsize))
         file_times: list[float | None] = []
@@ -412,28 +430,42 @@ class RpmHandler(ArchiveHandler):
                 file_times.extend(self._newest_chunks(values))
         return newest_valid(file_times) or newest_valid([build])
 
-    def _header_dimensions(self, reader: BinaryReader) -> tuple[int, int]:
+    def _header_dimensions(
+        self, reader: BinaryReader, source: ArchiveSource
+    ) -> tuple[int, int] | None:
         """Read a header intro and validate its counts against the file.
+
+        A header that fits in the file but exceeds ``MAX_HEADER_ALLOC_BYTES``
+        or ``MAX_ARCHIVE_ENTRIES`` is a size limit, not corruption.
 
         Args:
             reader: Reader positioned at the header magic.
+            source: The archive, named in the log message.
 
         Returns:
-            ``(nindex, hsize)``.
+            ``(nindex, hsize)``, or ``None`` if the header is over the limits.
 
         Raises:
-            CorruptArchiveError: If the magic is wrong or the sizes are absurd.
+            CorruptArchiveError: If the magic is wrong or the header extends
+                past the end of the file.
         """
         magic, nindex, hsize = reader.unpack(">3s5xII")
         if magic != self._HEADER_MAGIC:
             raise CorruptArchiveError("bad RPM header magic")
+        if 16 * nindex + hsize > reader.size - reader.tell():
+            raise CorruptArchiveError(f"RPM header sizes {nindex}/{hsize} past EOF")
         if (
             nindex > MAX_ARCHIVE_ENTRIES
             or 16 * nindex > MAX_HEADER_ALLOC_BYTES
             or hsize > MAX_HEADER_ALLOC_BYTES
-            or 16 * nindex + hsize > reader.size - reader.tell()
         ):
-            raise CorruptArchiveError(f"RPM header sizes {nindex}/{hsize} too large")
+            logger.debug(
+                "RPM header %d/%d over the size limit, skipping %s",
+                nindex,
+                hsize,
+                source.path,
+            )
+            return None
         return nindex, hsize
 
     def _newest_chunks(self, values: memoryview) -> Iterator[float | None]:
@@ -475,6 +507,7 @@ class CpioHandler(StreamHandler):
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.CPIO})
+    stream_priority: ClassVar[int] = 50
 
     def matches_stream(self, head: bytes) -> bool:
         """Return whether ``head`` starts with a cpio magic.
@@ -612,8 +645,11 @@ class XarHandler(ArchiveHandler):
         Returns:
             POSIX seconds, or ``None`` if none is available.
 
+        A TOC that fits in the file but whose compressed or declared
+        uncompressed length exceeds ``MAX_HEADER_ALLOC_BYTES`` returns ``None``.
+
         Raises:
-            CorruptArchiveError: If the TOC is bad, truncated or too large.
+            CorruptArchiveError: If the TOC is bad or truncated.
             OSError: If the file cannot be read.
         """
         with BinaryReader.open(source.path) as reader:
@@ -621,10 +657,13 @@ class XarHandler(ArchiveHandler):
             if (
                 magic != b"xar!"
                 or header_size < struct.calcsize(self._HEADER)
-                or comp_len > MAX_HEADER_ALLOC_BYTES
-                or uncomp_len > MAX_HEADER_ALLOC_BYTES
+                or header_size > reader.size
+                or comp_len > reader.size - header_size
             ):
                 raise CorruptArchiveError("bad xar header")
+            if comp_len > MAX_HEADER_ALLOC_BYTES or uncomp_len > MAX_HEADER_ALLOC_BYTES:
+                logger.debug("xar TOC over the size limit, skipping %s", source.path)
+                return None
             reader.seek(header_size)
             compressed = reader.read_exact(comp_len)
         toc = self._inflate(compressed, uncomp_len)
