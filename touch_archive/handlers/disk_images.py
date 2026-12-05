@@ -20,11 +20,12 @@ impossible values in the structures that are parsed.
 from __future__ import annotations
 
 import bz2
+import logging
 import plistlib
 import struct
 import xml.parsers.expat
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +37,7 @@ from isoparser import source as iso_source
 
 from touch_archive.binary import BinaryReader
 from touch_archive.errors import CorruptArchiveError
+from touch_archive.handlers._udf import UdfVolume
 from touch_archive.handlers.base import REGISTRY, ArchiveHandler
 from touch_archive.models import (
     MAX_ARCHIVE_ENTRIES,
@@ -44,13 +46,14 @@ from touch_archive.models import (
     FileType,
 )
 from touch_archive.timestamps import (
-    ecma167_to_timestamp,
     mac_hfs_to_timestamp,
     newest_valid,
     vhd_epoch_to_timestamp,
     windows_filetime_to_timestamp,
 )
 from touch_archive.xmlsafe import parse_xml
+
+logger: Final[logging.Logger] = logging.getLogger("touch_archive")
 
 # --- ISO 9660 ---------------------------------------------------------------
 
@@ -185,7 +188,8 @@ class IsoHandler(ArchiveHandler):
     def _sizes_are_sane(reader: BinaryReader) -> bool:
         """Refuse path tables and root extents ``isoparser`` would over-read.
 
-        Checks every primary volume descriptor before the set terminator.
+        Checks every primary volume descriptor before the set terminator and
+        refuses a set with no terminator in the first 32 descriptors.
         """
         for sector in range(16, 16 + _ISO_MAX_DESCRIPTORS):
             offset = sector * _ISO_SECTOR
@@ -201,284 +205,10 @@ class IsoHandler(ArchiveHandler):
             root_length: int = struct.unpack_from("<I", vd, 156 + 10)[0]
             if max(path_table, root_length) > MAX_HEADER_ALLOC_BYTES:
                 return False
-        return True
+        return False  # no terminator within the window: leave it unchecked
 
 
 # --- UDF --------------------------------------------------------------------
-
-
-class _UdfUnsupportedError(Exception):
-    """Internal: the volume uses a UDF feature this walker does not follow."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Partition:
-    start: int
-    length: int
-
-
-class UdfVolume:
-    """Bounded ECMA-167 / UDF reader shared by the ISO and UDF handlers.
-
-    Finds the anchor at sector 256 (2048-byte, then 512-byte sectors),
-    validates every descriptor tag (identifier and checksum), reads the Main
-    Volume Descriptor Sequence, resolves the File Set Descriptor through the
-    Logical Volume Descriptor and walks directories from the root ICB.
-    """
-
-    _VRS_START: ClassVar[int] = 32768
-    _VRS_COUNT: ClassVar[int] = 9
-    _ANCHOR_SECTOR: ClassVar[int] = 256
-    _MAX_VDS_SECTORS: ClassVar[int] = 4096
-    _ENTRY_TAGS: ClassVar[frozenset[int]] = frozenset({261, 266})
-
-    def __init__(self, reader: BinaryReader) -> None:
-        """Wrap an open image.
-
-        Args:
-            reader: Reader over the whole image.
-        """
-        self._reader = reader
-        self._sector = 2048
-        self._partitions: dict[int, _Partition] = {}
-        self._maps: list[int | None] = []
-
-    @classmethod
-    def has_recognition_sequence(cls, reader: BinaryReader) -> bool:
-        """Return whether a ``BEA01`` plus ``NSR02``/``NSR03`` sequence exists.
-
-        Args:
-            reader: Reader over the image.
-        """
-        seen: set[bytes] = set()
-        for index in range(cls._VRS_COUNT):
-            offset = cls._VRS_START + index * 2048 + 1
-            if offset + 5 > reader.size:
-                break
-            reader.seek(offset)
-            seen.add(reader.read_exact(5))
-        return b"BEA01" in seen and bool(seen & {b"NSR02", b"NSR03"})
-
-    def newest_timestamp(self) -> float | None:
-        """Return the newest file-entry modification time.
-
-        Falls back to the Primary Volume Descriptor recording time when the
-        walk is unavailable or finds nothing.
-
-        Returns:
-            POSIX seconds, or ``None``.
-
-        Raises:
-            CorruptArchiveError: If a parsed structure is bad or truncated.
-        """
-        anchor = self._find_anchor()
-        if anchor is None:
-            return None
-        length, location = struct.unpack_from("<II", anchor, 16)
-        recorded, lvd = self._scan_vds(location, length)
-        try:
-            walked = self._walk(lvd) if lvd is not None else None
-        except _UdfUnsupportedError:
-            walked = None
-        return walked if walked is not None else newest_valid([recorded])
-
-    @staticmethod
-    def _tag_id(block: bytes) -> int | None:
-        """Return the tag identifier if the 16-byte tag checksum is valid."""
-        if len(block) < 16:
-            return None
-        if (sum(block[0:4]) + sum(block[5:16])) & 0xFF != block[4]:
-            return None
-        ident: int = struct.unpack_from("<H", block, 0)[0]
-        return ident
-
-    def _find_anchor(self) -> bytes | None:
-        for sector in (2048, 512):
-            offset = self._ANCHOR_SECTOR * sector
-            if offset + sector > self._reader.size:
-                continue
-            self._reader.seek(offset)
-            block = self._reader.read_exact(sector)
-            if self._tag_id(block) == 2:
-                self._sector = sector
-                return block
-        return None
-
-    def _scan_vds(
-        self, location: int, length: int
-    ) -> tuple[float | None, bytes | None]:
-        """Read the PVD time, partitions and the first LVD from the VDS."""
-        sector = self._sector
-        count = min(length // sector, self._MAX_VDS_SECTORS)
-        if location * sector + count * sector > self._reader.size:
-            raise CorruptArchiveError("UDF volume descriptor sequence truncated")
-        recorded: float | None = None
-        lvd: bytes | None = None
-        for index in range(count):
-            self._reader.seek((location + index) * sector)
-            block = self._reader.read_exact(sector)
-            ident = self._tag_id(block)
-            if ident == 8:
-                break
-            if ident == 1 and recorded is None:
-                recorded = ecma167_to_timestamp(block[376:388])
-            elif ident == 5:
-                number: int = struct.unpack_from("<H", block, 22)[0]
-                start, plen = struct.unpack_from("<II", block, 188)
-                self._partitions.setdefault(number, _Partition(start, plen))
-            elif ident == 6 and lvd is None:
-                lvd = block
-        return recorded, lvd
-
-    def _parse_maps(self, lvd: bytes) -> None:
-        """Map partition reference numbers to partition numbers.
-
-        Type 1 maps and sparable type 2 maps are readable; metadata and
-        virtual maps are recorded as ``None`` (unsupported).
-        """
-        table_len, count = struct.unpack_from("<II", lvd, 264)
-        if 440 + table_len > len(lvd) or count > table_len:
-            raise CorruptArchiveError("UDF partition map table overruns the LVD")
-        pos = 440
-        end = 440 + table_len
-        for _ in range(count):
-            if pos + 2 > end:
-                raise CorruptArchiveError("UDF partition map truncated")
-            map_type, map_len = lvd[pos], lvd[pos + 1]
-            if map_len < 6 or pos + map_len > end:
-                raise CorruptArchiveError("bad UDF partition map length")
-            if map_type == 1:
-                self._maps.append(struct.unpack_from("<H", lvd, pos + 4)[0])
-            elif (
-                map_len >= 40 and lvd[pos + 5 : pos + 28] == b"*UDF Sparable Partition"
-            ):
-                self._maps.append(struct.unpack_from("<H", lvd, pos + 38)[0])
-            else:
-                self._maps.append(None)
-            pos += map_len
-
-    def _block_offset(self, ref: int, lbn: int) -> int:
-        """Return the byte offset of logical block ``lbn`` in partition ``ref``."""
-        if self._maps:
-            if ref >= len(self._maps):
-                raise CorruptArchiveError(f"UDF partition reference {ref} unknown")
-            number = self._maps[ref]
-            if number is None:
-                raise _UdfUnsupportedError("metadata or virtual partition")
-        elif len(self._partitions) == 1 and ref == 0:
-            number = next(iter(self._partitions))
-        else:
-            raise _UdfUnsupportedError("no partition map")
-        partition = self._partitions.get(number)
-        if partition is None:
-            raise CorruptArchiveError(f"UDF partition {number} has no descriptor")
-        if lbn >= partition.length:
-            raise CorruptArchiveError(f"UDF block {lbn} outside its partition")
-        return (partition.start + lbn) * self._sector
-
-    def _read_descriptor(self, ref: int, lbn: int, idents: frozenset[int]) -> bytes:
-        offset = self._block_offset(ref, lbn)
-        if offset + self._sector > self._reader.size:
-            raise CorruptArchiveError("UDF descriptor beyond end of image")
-        self._reader.seek(offset)
-        block = self._reader.read_exact(self._sector)
-        if self._tag_id(block) not in idents:
-            raise CorruptArchiveError(f"bad UDF descriptor tag at block {lbn}")
-        return block
-
-    def _walk(self, lvd: bytes) -> float | None:
-        block_size: int = struct.unpack_from("<I", lvd, 212)[0]
-        if block_size != self._sector:
-            raise _UdfUnsupportedError("logical block size differs from sector size")
-        self._parse_maps(lvd)
-        _, fsd_lbn, fsd_ref = struct.unpack_from("<IIH", lvd, 248)
-        fsd = self._read_descriptor(fsd_ref, fsd_lbn, frozenset({256}))
-        _, root_lbn, root_ref = struct.unpack_from("<IIH", fsd, 400)
-        root = (root_ref, root_lbn)
-        visited: set[tuple[int, int]] = {root}
-        stack = [root]
-        candidates: list[float | None] = []
-        count = 0
-        while stack:
-            ref, lbn = stack.pop()
-            entry = self._read_descriptor(ref, lbn, self._ENTRY_TAGS)
-            for chars, child in self._fids(self._directory_data(entry, ref)):
-                count += 1
-                if count > MAX_ARCHIVE_ENTRIES:
-                    return newest_valid(candidates)
-                child_entry = self._read_descriptor(*child, self._ENTRY_TAGS)
-                candidates.append(self._modification_time(child_entry))
-                if chars & 0x02 and child not in visited:
-                    visited.add(child)
-                    stack.append(child)
-        return newest_valid(candidates)
-
-    @staticmethod
-    def _modification_time(entry: bytes) -> float | None:
-        offset = 84 if struct.unpack_from("<H", entry, 0)[0] == 261 else 92
-        return ecma167_to_timestamp(entry[offset : offset + 12])
-
-    def _directory_data(self, entry: bytes, ref: int) -> bytes:
-        """Return a directory's data (its File Identifier Descriptors)."""
-        strategy: int = struct.unpack_from("<H", entry, 20)[0]
-        if strategy != 4:
-            raise _UdfUnsupportedError(f"ICB strategy {strategy}")
-        ad_type = struct.unpack_from("<H", entry, 34)[0] & 0x07
-        info_len: int = struct.unpack_from("<Q", entry, 56)[0]
-        if struct.unpack_from("<H", entry, 0)[0] == 261:
-            ea_len, ad_len = struct.unpack_from("<II", entry, 168)
-            start = 176 + ea_len
-        else:
-            ea_len, ad_len = struct.unpack_from("<II", entry, 208)
-            start = 216 + ea_len
-        if start + ad_len > len(entry):
-            raise CorruptArchiveError("UDF allocation descriptors overrun the ICB")
-        ads = entry[start : start + ad_len]
-        if ad_type == 3:
-            if info_len > ad_len:
-                raise CorruptArchiveError("UDF embedded data shorter than its length")
-            return ads[:info_len]
-        if info_len > MAX_HEADER_ALLOC_BYTES:
-            raise _UdfUnsupportedError("directory larger than the allocation cap")
-        if ad_type not in (0, 1):
-            raise _UdfUnsupportedError(f"allocation descriptor type {ad_type}")
-        return self._read_extents(ads, ad_type, ref, info_len)
-
-    def _read_extents(self, ads: bytes, ad_type: int, ref: int, info_len: int) -> bytes:
-        size = 8 if ad_type == 0 else 16
-        parts: list[bytes] = []
-        remaining = info_len
-        for pos in range(0, len(ads) - size + 1, size):
-            if remaining <= 0:
-                break
-            raw_len, lbn = struct.unpack_from("<II", ads, pos)
-            ext_ref = ref if ad_type == 0 else struct.unpack_from("<H", ads, pos + 8)[0]
-            extent_len = raw_len & 0x3FFFFFFF
-            if extent_len == 0:
-                break
-            if raw_len >> 30 != 0:
-                raise _UdfUnsupportedError("unrecorded or continuation extent")
-            offset = self._block_offset(ext_ref, lbn)
-            take = min(extent_len, remaining)
-            self._reader.seek(offset)
-            parts.append(self._reader.read_exact(take))
-            remaining -= take
-        if remaining > 0:
-            raise CorruptArchiveError("UDF directory extents shorter than its length")
-        return b"".join(parts)
-
-    def _fids(self, data: bytes) -> Iterator[tuple[int, tuple[int, int]]]:
-        """Yield ``(characteristics, (ref, lbn))`` for live child FIDs."""
-        pos = 0
-        while pos + 38 <= len(data):
-            if self._tag_id(data[pos : pos + 16]) != 257:
-                raise CorruptArchiveError(f"bad UDF file identifier at {pos}")
-            chars, fi_len = data[pos + 18], data[pos + 19]
-            lbn, ref = struct.unpack_from("<IH", data, pos + 24)
-            iu_len: int = struct.unpack_from("<H", data, pos + 36)[0]
-            if not chars & 0x0C:  # skip deleted (0x04) and parent (0x08)
-                yield chars, (ref, lbn)
-            pos += (38 + iu_len + fi_len + 3) & ~3
 
 
 @REGISTRY.register
@@ -681,7 +411,8 @@ class VhdHandler(ArchiveHandler):
 
     The footer (cookie ``conectix``, big-endian) is the last 512 bytes, or the
     last 511 bytes for some old tools; dynamic images also keep a copy at
-    offset 0. A footer is trusted only if its checksum (u32 at 64) matches.
+    offset 0. A footer is trusted only if its checksum (u32 at 64) matches;
+    when no candidate has a valid checksum the image is treated as corrupt.
     Fixtures: ``disk_dynamic.vhd`` and ``disk_fixed.vhd.gz``
     (``qemu-img create -f vpc``; ``qemu-img info`` and ``7z l -slt``).
     """
@@ -762,14 +493,23 @@ class DmgHandler(ArchiveHandler):
     _RAW: ClassVar[int] = 0x00000001
     _ZLIB: ClassVar[int] = 0x80000005
     _BZIP2: ClassVar[int] = 0x80000006
+    _PIECE: ClassVar[int] = 64 * 1024
+    _MAX_PARTITIONS: ClassVar[int] = 64
     _PLIST_ERRORS: ClassVar[tuple[type[Exception], ...]] = (
         plistlib.InvalidFileException,
         ValueError,
         xml.parsers.expat.ExpatError,
+        IndexError,
+        AttributeError,
+        TypeError,
+        KeyError,
     )
 
     def newest_timestamp(self, source: ArchiveSource) -> float | None:
         """Return the HFS+ volume ``modifyDate``.
+
+        At most 64 partitions are examined, and each chunk is decoded at most
+        once per call.
 
         Args:
             source: The detected image.
@@ -801,10 +541,13 @@ class DmgHandler(ArchiveHandler):
                 raise CorruptArchiveError("DMG plist outside the file")
             reader.seek(xml_offset)
             partitions = self._partitions(reader.read_exact(xml_length))
-            for mish in partitions:
+            if len(partitions) > self._MAX_PARTITIONS:
+                logger.debug("DMG partition limit reached; checking the first 64")
+            cache: dict[tuple[int, int], bytes] = {}
+            for mish in partitions[: self._MAX_PARTITIONS]:
                 chunks, base = self._parse_mish(mish)
                 try:
-                    header = self._read_sectors(reader, data_fork + base, chunks, 2, 2)
+                    header = self._read_sectors(reader, data_fork + base, chunks, cache)
                 except _DmgUnsupportedError:
                     continue
                 if header is not None and header[:2] in (b"H+", b"HX"):
@@ -814,26 +557,24 @@ class DmgHandler(ArchiveHandler):
 
     def _partitions(self, xml_data: bytes) -> list[bytes]:
         """Return ``mish`` blocks, HFS-named partitions first."""
-        try:
-            plist = plistlib.loads(xml_data, fmt=plistlib.FMT_XML)
-        except self._PLIST_ERRORS as exc:
-            raise CorruptArchiveError(f"bad DMG plist: {exc}") from exc
-        fork = plist.get("resource-fork") if isinstance(plist, dict) else None
-        if fork is None:
-            return []
-        blkx = fork.get("blkx") if isinstance(fork, dict) else None
-        if not isinstance(blkx, list) or len(blkx) > MAX_ARCHIVE_ENTRIES:
-            raise CorruptArchiveError("bad DMG blkx list")
         named: list[bytes] = []
         others: list[bytes] = []
-        for entry in blkx:
-            if not isinstance(entry, dict) or not isinstance(entry.get("Data"), bytes):
-                raise CorruptArchiveError("bad DMG blkx entry")
-            name = entry.get("Name", "")
-            target = (
-                named if isinstance(name, str) and "hfs" in name.lower() else others
-            )
-            target.append(entry["Data"])
+        try:
+            plist = plistlib.loads(xml_data, fmt=plistlib.FMT_XML)
+            fork = plist.get("resource-fork")
+            if fork is None:
+                return []
+            blkx = fork["blkx"]
+            if not isinstance(blkx, list):
+                raise TypeError("blkx is not an array")
+            for entry in blkx:
+                data = entry["Data"]
+                name = entry.get("Name", "")
+                if not isinstance(data, bytes) or not isinstance(name, str):
+                    raise TypeError("blkx entry has wrong types")
+                (named if "hfs" in name.lower() else others).append(data)
+        except self._PLIST_ERRORS as exc:
+            raise CorruptArchiveError(f"bad DMG plist: {exc}") from exc
         return named + others
 
     @staticmethod
@@ -858,13 +599,11 @@ class DmgHandler(ArchiveHandler):
         reader: BinaryReader,
         base: int,
         chunks: list[_Chunk],
-        first: int,
-        count: int,
+        cache: dict[tuple[int, int], bytes],
     ) -> bytes | None:
-        """Return partition sectors ``first..first+count``, or ``None`` if unmapped."""
+        """Return partition sectors 2-3 (the HFS+ volume header), or ``None``."""
         out = bytearray()
-        sector = first
-        stop = first + count
+        sector, stop = 2, 4
         while sector < stop:
             chunk = next(
                 (
@@ -878,9 +617,14 @@ class DmgHandler(ArchiveHandler):
             if chunk is None:
                 return None
             upto = min(stop, chunk.sector + chunk.count) - chunk.sector
-            data = self._decode(reader, base, chunk, upto * self._SECTOR)
+            need = upto * self._SECTOR
+            key = (base + chunk.offset, chunk.length)
+            data = cache.get(key, b"")
+            if len(data) < need:
+                data = self._decode(reader, base, chunk, need)
+                cache[key] = data
             rel = sector - chunk.sector
-            out += data[rel * self._SECTOR : upto * self._SECTOR]
+            out += data[rel * self._SECTOR : need]
             sector = chunk.sector + upto
         return bytes(out)
 
@@ -890,9 +634,14 @@ class DmgHandler(ArchiveHandler):
         """Decode the first ``need`` bytes of a chunk with bounded output."""
         if chunk.kind in self._ZERO_KINDS:
             return bytes(need)
-        if chunk.kind not in (self._RAW, self._ZLIB, self._BZIP2):
-            raise _DmgUnsupportedError(f"chunk type {chunk.kind:#x}")
         start = base + chunk.offset
+        if chunk.kind == self._RAW:
+            if need > chunk.length or start + chunk.length > reader.size:
+                raise CorruptArchiveError("raw DMG chunk outside the file")
+            reader.seek(start)
+            return reader.read_exact(need)
+        if chunk.kind not in (self._ZLIB, self._BZIP2):
+            raise _DmgUnsupportedError(f"chunk type {chunk.kind:#x}")
         if (
             chunk.count * self._SECTOR > MAX_HEADER_ALLOC_BYTES
             or chunk.length > MAX_HEADER_ALLOC_BYTES
@@ -900,19 +649,54 @@ class DmgHandler(ArchiveHandler):
         ):
             raise CorruptArchiveError("DMG chunk outside the file or too large")
         reader.seek(start)
-        if chunk.kind == self._RAW:
-            if need > chunk.length:
-                raise CorruptArchiveError("raw DMG chunk shorter than its sectors")
-            return reader.read_exact(need)
-        packed = reader.read_exact(chunk.length)
-        try:
-            if chunk.kind == self._ZLIB:
-                data = zlib.decompressobj().decompress(packed, need)
-            else:
-                data = bz2.BZ2Decompressor().decompress(packed, max_length=need)
-        # The input is already in memory, so bz2's OSError means bad data here.
-        except (zlib.error, OSError, EOFError, ValueError) as exc:
-            raise CorruptArchiveError(f"bad DMG chunk: {exc}") from exc
+        if chunk.kind == self._ZLIB:
+            data = self._inflate(reader, chunk.length, need)
+        else:
+            data = self._bunzip(reader, chunk.length, need)
         if len(data) < need:
             raise CorruptArchiveError("DMG chunk decompressed short")
         return data
+
+    def _inflate(self, reader: BinaryReader, length: int, need: int) -> bytes:
+        """Inflate from the reader in 64 KiB pieces until ``need`` bytes exist."""
+        decompressor = zlib.decompressobj()
+        out = bytearray()
+        consumed = 0
+        pending = b""
+        while len(out) < need and not decompressor.eof:
+            if not pending:
+                if consumed >= length:
+                    break
+                pending = reader.read_exact(min(self._PIECE, length - consumed))
+                consumed += len(pending)
+            before = (len(out), len(pending))
+            try:
+                out += decompressor.decompress(pending, need - len(out))
+            except zlib.error as exc:
+                raise CorruptArchiveError(f"bad DMG zlib chunk: {exc}") from exc
+            pending = decompressor.unconsumed_tail
+            if (len(out), len(pending)) == before:
+                break
+        return bytes(out)
+
+    def _bunzip(self, reader: BinaryReader, length: int, need: int) -> bytes:
+        """Decompress bzip2 from the reader in 64 KiB pieces until ``need`` bytes."""
+        decompressor = bz2.BZ2Decompressor()
+        out = bytearray()
+        consumed = 0
+        while len(out) < need and not decompressor.eof:
+            piece = b""
+            if decompressor.needs_input:
+                if consumed >= length:
+                    break
+                piece = reader.read_exact(min(self._PIECE, length - consumed))
+                consumed += len(piece)
+            try:
+                # No file I/O inside: bz2 signals invalid data with OSError.
+                produced = decompressor.decompress(piece, max_length=need - len(out))
+            except (OSError, EOFError, ValueError) as exc:
+                raise CorruptArchiveError(f"bad DMG bzip2 chunk: {exc}") from exc
+            if not produced and not piece:
+                break
+            out += produced
+        return bytes(out)

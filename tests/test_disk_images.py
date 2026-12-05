@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import bz2
 import gzip
+import io
 import os
 import plistlib
 import struct
+import time
 import zlib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,9 +17,10 @@ from types import SimpleNamespace
 import pytest
 from conftest import NEW_TS, OLD_TS, assert_robust, data_path, make_source, write_file
 
+from touch_archive.binary import BinaryReader
 from touch_archive.detect import FileTypeDetector
 from touch_archive.errors import CorruptArchiveError
-from touch_archive.handlers import disk_images
+from touch_archive.handlers import _udf, disk_images
 from touch_archive.handlers.base import REGISTRY
 from touch_archive.handlers.disk_images import (
     DmgHandler,
@@ -136,6 +139,18 @@ def test_iso_huge_root_extent_is_not_read(tmp_path: Path) -> None:
     struct.pack_into(">I", data, pvd + 156 + 14, 0x7FFFFFFF)
     path = write_file(tmp_path, "huge.iso", bytes(data))
     assert run(ISO, path, FileType.ISO) is None
+
+
+@pytest.mark.parametrize(("terminated", "expected"), [(True, True), (False, False)])
+def test_iso_precheck_requires_terminator(terminated: bool, expected: bool) -> None:
+    """32 descriptors without a terminator are never handed to isoparser."""
+    data = bytearray(50 * 2048)
+    for sector in range(16, 48):
+        data[sector * 2048 : sector * 2048 + 7] = b"\x02CD001\x01"
+    if terminated:
+        data[47 * 2048] = 255
+    reader = BinaryReader(io.BytesIO(bytes(data)), len(data))
+    assert IsoHandler._sizes_are_sane(reader) is expected
 
 
 def test_iso_entry_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,8 +276,11 @@ def build_udf(
     strategy: int = 4,
     metadata_map: bool = False,
     pvd_time: int = OLD_TS,
+    deleted: int = 0,
 ) -> bytes:
     """Build a pure UDF image whose root holds ``(atime, mtime)`` files.
+
+    ``deleted`` deleted FIDs are placed after the first file's FID.
 
     Partition blocks: 0 FSD, 1 root FE, 2 root directory data (for short_ad and
     long_ad), 3 subdirectory FE, then one block per file entry.
@@ -307,8 +325,10 @@ def build_udf(
     put(part_start, tagged(256, fsd, 0))
 
     fids = fid(0x0A, 1, b"")
-    for block_no in file_blocks[: len(files)]:
+    for index, block_no in enumerate(file_blocks[: len(files)]):
         fids += fid(0x00, block_no)
+        if index == 0:
+            fids += fid(0x04, 0) * deleted
     if subdir_file:
         fids += fid(0x02, 3)
     if self_loop:
@@ -428,6 +448,40 @@ def test_udf_no_anchor_is_none(tmp_path: Path) -> None:
     data[256 * 2048 : 257 * 2048] = bytes(2048)
     path = write_file(tmp_path, "noavdp.udf", bytes(data))
     assert run(UDF, path, FileType.UDF) is None
+
+
+def test_udf_deleted_fids_count_toward_entry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleted FIDs count toward the cap; reaching it returns what was gathered."""
+    monkeypatch.setattr(_udf, "MAX_ARCHIVE_ENTRIES", 5)
+    data = build_udf([(OLD_TS, OLD_TS), (OLD_TS, NEW_TS)], dir_ad=0, deleted=10)
+    path = write_file(tmp_path, "del.udf", data)
+    start = time.monotonic()
+    assert run(UDF, path, FileType.UDF) == OLD_TS
+    assert time.monotonic() - start < 2
+
+
+def test_udf_directory_byte_budget_ends_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Directory data read across the whole walk shares one byte budget."""
+    monkeypatch.setattr(_udf, "MAX_HEADER_ALLOC_BYTES", 120)
+    data = build_udf([(OLD_TS, OLD_TS + 5)], subdir_file=(OLD_TS, NEW_TS))
+    path = write_file(tmp_path, "budget.udf", data)
+    start = time.monotonic()
+    assert run(UDF, path, FileType.UDF) == OLD_TS + 5
+    assert time.monotonic() - start < 2
+
+
+def test_udf_extent_beyond_partition_is_skipped(tmp_path: Path) -> None:
+    """A directory extent ending past its partition is skipped, not corrupt."""
+    data = bytearray(build_udf([(OLD_TS, NEW_TS)], dir_ad=0, pvd_time=OLD_TS))
+    root = (257 + 1) * 2048
+    struct.pack_into("<Q", data, root + 56, 0x100000)
+    struct.pack_into("<I", data, root + 176, 0x100000)
+    path = write_file(tmp_path, "far.udf", bytes(data))
+    assert run(UDF, path, FileType.UDF) == OLD_TS
 
 
 def test_udf_robust(tmp_path: Path) -> None:
@@ -792,6 +846,75 @@ def test_dmg_bad_mish_is_corrupt(tmp_path: Path) -> None:
         run(DMG, path, FileType.DMG)
 
 
+@pytest.mark.parametrize(
+    "plist",
+    [
+        b'<plist version="1.0"><key>a</key></plist>',
+        b'<plist version="1.0"><date>x</date></plist>',
+        plistlib.dumps({"resource-fork": ["blkx"]}),
+        plistlib.dumps({"resource-fork": {"blkx": {"Data": b"mish"}}}),
+        plistlib.dumps({"resource-fork": {"blkx": ["entry"]}}),
+        plistlib.dumps(["resource-fork"]),
+    ],
+    ids=["lone-key", "bad-date", "fork-list", "blkx-dict", "entry-str", "root-list"],
+)
+def test_dmg_malformed_plist_is_corrupt(tmp_path: Path, plist: bytes) -> None:
+    """Every plistlib failure and wrong-typed structure maps to corrupt."""
+    part = hfs_partition(create=OLD_TS, modify=NEW_TS)
+    path = write_file(tmp_path, "p.dmg", build_dmg(part, plist=plist))
+    with pytest.raises(CorruptArchiveError):
+        run(DMG, path, FileType.DMG)
+
+
+def test_dmg_many_partitions_on_one_chunk_is_fast(tmp_path: Path) -> None:
+    """1,000 blkx entries sharing one non-HFS zlib chunk: bounded work."""
+    part = bytes(4096)
+    packed = zlib.compress(part)
+    entry = {"Name": "Apple_HFS", "Data": mish(8, 0x80000005, len(packed))}
+    plist = plistlib.dumps({"resource-fork": {"blkx": [entry] * 1000}})
+    path = write_file(tmp_path, "many.dmg", build_dmg(part, codec="zlib", plist=plist))
+    start = time.monotonic()
+    assert run(DMG, path, FileType.DMG) is None
+    assert time.monotonic() - start < 2
+
+
+def test_dmg_large_raw_chunk_is_not_corrupt(tmp_path: Path) -> None:
+    """A raw chunk declaring 1 GiB of sectors reads only the header sectors."""
+    size = 2**30
+    part = hfs_partition(create=OLD_TS, modify=NEW_TS)
+    entry = {"Name": "Apple_HFS", "Data": mish(size // 512, 0x00000001, size)}
+    plist = plistlib.dumps({"resource-fork": {"blkx": [entry]}})
+    koly = bytearray(512)
+    koly[0:4] = b"koly"
+    struct.pack_into(">III", koly, 4, 4, 512, 1)
+    struct.pack_into(">QQ", koly, 24, 0, size)
+    struct.pack_into(">QQ", koly, 216, size, len(plist))
+    path = tmp_path / "sparse.dmg"
+    with path.open("wb") as handle:
+        handle.write(part)
+        handle.seek(size)
+        handle.write(plist + bytes(koly))
+    assert run(DMG, path, FileType.DMG) == NEW_TS
+
+
+def test_dmg_zlib_chunk_is_read_in_pieces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the compressed prefix needed for the header sectors is read."""
+    part = hfs_partition(create=OLD_TS, modify=NEW_TS) + os.urandom(4 * 1024 * 1024)
+    path = write_file(tmp_path, "big.dmg", build_dmg(part, codec="zlib"))
+    reads: list[int] = []
+    original = BinaryReader.read_exact
+
+    def spy(self: BinaryReader, count: int) -> bytes:
+        reads.append(count)
+        return original(self, count)
+
+    monkeypatch.setattr(BinaryReader, "read_exact", spy)
+    assert run(DMG, path, FileType.DMG) == NEW_TS
+    assert max(reads) <= 1024 * 1024
+
+
 def test_dmg_robust(tmp_path: Path) -> None:
     """The DMG handler survives truncation and corruption."""
     for name in ("dmg_hfsplus_zlib.dmg", "dmg_fat_bzip2.dmg", "dmg_fat_lzfse.dmg"):
@@ -825,5 +948,18 @@ def test_unreadable_propagates_oserror(
     try:
         with pytest.raises(PermissionError):
             handler.newest_timestamp(source)  # type: ignore[attr-defined]
+    finally:
+        path.chmod(0o600)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
+def test_unreadable_udf_propagates_oserror(tmp_path: Path) -> None:
+    """The UDF handler lets permission errors through."""
+    path = write_file(tmp_path, "u.udf", gunzip_fixture("disk_hybrid_udf.iso.gz"))
+    source = make_source(path, FileType.UDF)
+    path.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            UDF.newest_timestamp(source)
     finally:
         path.chmod(0o600)
