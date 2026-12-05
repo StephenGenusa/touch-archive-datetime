@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import gzip
 import io
+import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import py7zr
 import pytest
@@ -21,6 +24,9 @@ from touch_archive.handlers.modern import (
     ZpaqHandler,
 )
 from touch_archive.models import FileType
+
+if TYPE_CHECKING:
+    from _typeshed import Buffer
 
 
 def build_7z(
@@ -182,10 +188,11 @@ class CountingFile(io.RawIOBase):
     def tell(self) -> int:
         return self._buf.tell()
 
-    def readinto(self, buffer) -> int:  # type: ignore[no-untyped-def]
-        count = self._buf.readinto(buffer)
+    def readinto(self, buffer: Buffer) -> int:
+        view = memoryview(buffer)
+        count = self._buf.readinto(view) or 0
         self.bytes_read += count
-        self.max_read = max(self.max_read, len(buffer))
+        self.max_read = max(self.max_read, len(view))
         return count
 
 
@@ -214,13 +221,25 @@ def test_warc_bare_lf_and_offsets_and_warc_1_1() -> None:
     assert WarcHandler().newest_from_stream(io.BytesIO(data)) == pytest.approx(NEW_TS)
 
 
-def test_warc_does_not_read_payload_when_seekable() -> None:
+class CountingFileIO(io.FileIO):
+    """Plain file recording the bytes read through it."""
+
+    bytes_read = 0
+
+    def readinto(self, buffer: Buffer) -> int:
+        count = super().readinto(buffer) or 0
+        self.bytes_read += count
+        return count
+
+
+def test_warc_does_not_read_payload_on_plain_file(tmp_path: Path) -> None:
     payload = b"\0" * BIG
     data = three_records(payload)
     headers_total = len(data) - len(payload)
-    raw = CountingFile(data)
-    stream = io.BufferedReader(raw, buffer_size=128)
-    assert WarcHandler().newest_from_stream(stream) == pytest.approx(NEW_TS)
+    path = write_file(tmp_path, "p.warc", data)
+    raw = CountingFileIO(path, "rb")
+    with io.BufferedReader(raw, buffer_size=128) as stream:
+        assert WarcHandler().newest_from_stream(stream) == pytest.approx(NEW_TS)
     assert raw.bytes_read < headers_total + 1024
 
 
@@ -268,7 +287,9 @@ def test_warc_bad_content_length_is_corrupt(length: str) -> None:
         lambda d: d.replace(b"Content-Length: 1", b"Content-Length: 9999", 1),
     ],
 )
-def test_warc_truncated_or_garbled_is_corrupt(mutate) -> None:  # type: ignore[no-untyped-def]
+def test_warc_truncated_or_garbled_is_corrupt(
+    mutate: Callable[[bytes], bytes],
+) -> None:
     data = mutate(three_records())
     for stream in (
         io.BytesIO(data),
@@ -408,3 +429,113 @@ def test_zpaq_missing_file_propagates_oserror(tmp_path: Path) -> None:
 
 def test_zpaq_robust(tmp_path: Path) -> None:
     assert_robust(ZpaqHandler(), FileType.ZPAQ, zpaq_archive(), tmp_path, name="r.zpaq")
+
+
+HOSTILE_LENGTHS = ["9" * 5000, str(10**30), str(2**63), "+5", "9" * 20, "1e3"]
+
+
+@pytest.mark.parametrize("length", HOSTILE_LENGTHS)
+def test_warc_hostile_content_length_is_corrupt(length: str, tmp_path: Path) -> None:
+    data = warc_record(NEW_DATE, b"hi", length=length)
+    with pytest.raises(CorruptArchiveError):
+        WarcHandler().newest_from_stream(io.BytesIO(data))
+    raw = CountingFile(data, seekable=False)
+    with pytest.raises(CorruptArchiveError):
+        WarcHandler().newest_from_stream(io.BufferedReader(raw))
+    path = write_file(tmp_path, "h.warc", data)
+    with pytest.raises(CorruptArchiveError):
+        WarcHandler().newest_timestamp(make_source(path, FileType.WARC))
+
+
+def test_warc_length_longer_than_plain_file_is_corrupt(tmp_path: Path) -> None:
+    path = write_file(tmp_path, "l.warc", warc_record(NEW_DATE, b"hi", length="500"))
+    with pytest.raises(CorruptArchiveError):
+        WarcHandler().newest_timestamp(make_source(path, FileType.WARC))
+
+
+def test_warc_space_padded_length_is_accepted() -> None:
+    data = warc_record(NEW_DATE, b"hi", length="  2  ")
+    assert WarcHandler().newest_from_stream(io.BytesIO(data)) == pytest.approx(NEW_TS)
+
+
+def test_warc_record_cap_stops_without_corruption(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import touch_archive.handlers.modern as modern
+
+    monkeypatch.setattr(modern, "MAX_ARCHIVE_ENTRIES", 2)
+    data = (
+        warc_record(OLD_DATE, b"a")
+        + warc_record(MID_DATE, b"b")
+        + warc_record(NEW_DATE, b"c")
+    )
+    with caplog.at_level(logging.DEBUG, logger="touch_archive"):
+        result = WarcHandler().newest_from_stream(io.BytesIO(data))
+    assert result == pytest.approx(struct_ts("20100101000000"))
+    assert "limit" in caplog.text
+
+
+def test_warc_missing_or_bad_date_is_skipped() -> None:
+    data = (
+        warc_record(None, b"a")
+        + warc_record("not a date", b"b")
+        + warc_record(OLD_DATE, b"c")
+    )
+    assert WarcHandler().newest_from_stream(io.BytesIO(data)) == pytest.approx(OLD_TS)
+    only_bad = warc_record(None, b"a") + warc_record("garbage", b"b")
+    assert WarcHandler().newest_from_stream(io.BytesIO(only_bad)) is None
+
+
+def test_zpaq_hit_cap_stops_without_corruption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import touch_archive.handlers.modern as modern
+
+    monkeypatch.setattr(modern, "MAX_ARCHIVE_ENTRIES", 1)
+    with caplog.at_level(logging.DEBUG, logger="touch_archive"):
+        result = zpaq_newest(tmp_path, zpaq_archive())
+    assert result == pytest.approx(OLD_TS)
+    assert "limit" in caplog.text
+
+
+def test_zpaq_name_split_across_chunk_boundary(tmp_path: Path) -> None:
+    block = zpaq_block(journal(ZPAQ_DATES["new"], "c"))
+    name_at = block.index(b"jDC")
+    for split in (name_at + 1, name_at + 10, name_at + 20, name_at + 28):
+        data = b"\x11" * (BIG - split) + block
+        assert zpaq_newest(tmp_path, data) == pytest.approx(NEW_TS), split
+
+
+def spec_block(name: str, level: int) -> bytes:
+    """Build a block field by field from the ZPAQ level 2 specification.
+
+    Shares no code or constants with the handler. Section numbers refer to
+    the ZPAQ Level 2 specification (v2.02).
+    """
+    # 2.1 Block header: components and hcomp, after the "zPQ" tag.
+    comp = bytes([1, 0x20])  # 2.2 component list: one CONST (type 1), arg 32
+    comp += bytes([0])  # 2.2 list terminated by a 0 byte
+    hcomp = bytes([56, 0])  # 2.3 HCOMP: HALT (56) then end-of-section 0
+    sizes = bytes([0, 0, 0, 0])  # 2.1 hh, hm, ph, pm
+    count = bytes([1])  # 2.1 n, number of components
+    body = sizes + count + comp + hcomp
+    header = b"zPQ" + bytes([level]) + bytes([1])  # 2.1 tag, level, type 1
+    header += len(body).to_bytes(2, "little")  # 2.1 hsize, little endian
+    header += body
+    # 2.4 Segment: start marker 1, NUL-terminated name and comment, reserved 0.
+    segment = bytes([1]) + name.encode("ascii") + bytes([0])
+    segment += b"comment" + bytes([0]) + bytes([0])
+    # 2.5 compressed data, 4 zero bytes, end-of-segment 255, end-of-block 255.
+    return header + segment + b"\x7e\x7f\x80" + bytes(4) + bytes([255, 255])
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_zpaq_spec_built_blocks(tmp_path: Path, level: int) -> None:
+    data = (
+        spec_block("jDC20010203040506c0000000001", level)
+        + spec_block("jDC20150607080910d0000000002", level)
+        + spec_block("jDC20100101000000h0000000003", level)
+    )
+    assert zpaq_newest(tmp_path, data) == pytest.approx(NEW_TS)

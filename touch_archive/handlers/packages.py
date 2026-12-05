@@ -9,6 +9,7 @@ the ``rpmfile`` package). The spec's CAB ``CFHEADER`` struct is
 from __future__ import annotations
 
 import io
+import logging
 import re
 import struct
 import zlib
@@ -32,6 +33,7 @@ from touch_archive.timestamps import (
 )
 from touch_archive.xmlsafe import parse_xml
 
+logger: Final[logging.Logger] = logging.getLogger("touch_archive")
 _CHUNK: Final[int] = 64 * 1024
 _HEAD_BYTES: Final[int] = 512
 
@@ -518,7 +520,8 @@ class CpioHandler(StreamHandler):
             if name == _CPIO_TRAILER:
                 return newest_valid(mtimes)
             mtimes.append(float(mtime))
-        raise CorruptArchiveError("cpio entry limit reached without a trailer")
+        logger.debug("cpio entry limit reached; stopping the walk")
+        return newest_valid(mtimes)
 
     def _read_entry(self, stream: BinaryIO) -> tuple[int, bytes]:
         """Read one entry header and skip its data.

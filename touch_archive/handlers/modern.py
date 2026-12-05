@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import lzma
+import os
 import re
 import struct
 import zlib
@@ -137,6 +139,7 @@ class RarHandler(ArchiveHandler):
 _WARC_LINE_CAP: Final[int] = 64 * 1024
 _WARC_HEADER_CAP: Final[int] = 1024 * 1024
 _WARC_SKIP_CHUNK: Final[int] = 64 * 1024
+_WARC_LENGTH: Final[re.Pattern[bytes]] = re.compile(rb"[0-9]{1,19}")
 
 
 def _read_full(stream: BinaryIO, count: int) -> bytes:
@@ -168,8 +171,9 @@ class WarcHandler(StreamHandler):
     block of exactly ``Content-Length`` bytes and a trailing blank line
     (``CRLF CRLF``; a bare ``LF LF`` is tolerated). The handler reads the
     headers, keeps ``WARC-Date`` and skips the block without inspecting or
-    retaining it: with ``seek`` on seekable streams, otherwise by reading and
-    discarding 64 KiB chunks, so a decompressor can feed it. A clean end of
+    retaining it: with ``seek`` on plain files (after checking the length
+    against the bytes remaining), otherwise by reading and discarding 64 KiB
+    chunks, so a decompressor can feed it. A clean end of
     stream at a record boundary ends the walk; end of stream anywhere inside a
     record is corruption. Dates are ISO-8601 UTC as written by the crawler, so
     they are record creation times, not file mtimes. Layouts follow WARC 1.0
@@ -226,7 +230,8 @@ class WarcHandler(StreamHandler):
             dates.append(date)
             self._skip_block(stream, length)
             self._read_terminator(stream)
-        raise CorruptArchiveError("WARC record limit reached")
+        logger.debug("WARC record limit reached; stopping the walk")
+        return newest_valid(dates)
 
     @staticmethod
     def _require_newline(line: bytes) -> None:
@@ -264,7 +269,7 @@ class WarcHandler(StreamHandler):
                 date = parse_iso_datetime(value.decode("latin-1"))
             elif key == b"content-length":
                 text = value.strip()
-                if not (text.isascii() and text.isdigit()):
+                if _WARC_LENGTH.fullmatch(text) is None:
                     raise CorruptArchiveError("bad WARC Content-Length")
                 length = int(text)
         if length is None:
@@ -282,9 +287,14 @@ class WarcHandler(StreamHandler):
         Raises:
             CorruptArchiveError: If the stream ends inside the block.
         """
-        if count and stream.seekable():
-            stream.seek(count, 1)
-            return
+        if count and isinstance(stream, io.BufferedReader):
+            raw = stream.raw
+            if isinstance(raw, io.FileIO):
+                remaining = os.fstat(raw.fileno()).st_size - stream.tell()
+                if count > remaining:
+                    raise CorruptArchiveError("WARC block runs past end of file")
+                stream.seek(count, 1)
+                return
         while count > 0:
             chunk = stream.read(min(count, _WARC_SKIP_CHUNK))
             if not chunk:
@@ -346,9 +356,9 @@ class ZpaqHandler(ArchiveHandler):
     stored data could be accepted. At most ``MAX_ARCHIVE_ENTRIES`` hits are
     examined.
 
-    The layout was confirmed against libzpaq source, not against a real
-    sample: no ``zpaq`` binary could be run here, so the fixtures are
-    synthetic fixtures only.
+    The layout was confirmed against libzpaq source and the ZPAQ level 2
+    specification, not against a real sample: no ``zpaq`` binary could be run
+    here, so the layout is validated on synthetic fixtures only.
     """
 
     file_types: ClassVar[frozenset[FileType]] = frozenset({FileType.ZPAQ})
@@ -387,6 +397,8 @@ class ZpaqHandler(ArchiveHandler):
                 pos += _ZPAQ_CHUNK
         if hits == 0:
             raise CorruptArchiveError("no ZPAQ block found")
+        if hits >= MAX_ARCHIVE_ENTRIES:
+            logger.debug("ZPAQ block limit reached; stopping the scan")
         return newest_valid(dates)
 
     @staticmethod

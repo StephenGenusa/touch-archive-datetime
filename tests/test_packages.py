@@ -963,12 +963,18 @@ def test_xar_inflate_stops_at_declared_length(xar: XarHandler, tmp_path: Path) -
         xar.newest_timestamp(make_source(path, FileType.XAR))
 
 
-def test_cpio_entry_cap_without_trailer_is_corrupt(
+def test_cpio_entry_cap_stops_and_returns_newest(
     cpio: CpioHandler, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import touch_archive.handlers.packages as packages
 
     monkeypatch.setattr(packages, "MAX_ARCHIVE_ENTRIES", 1)
     data = cpio_newc([("a", OLD_TS, b"x"), ("b", NEW_TS, b"y")])
+    assert cpio.newest_from_stream(io.BytesIO(data)) == pytest.approx(OLD_TS)
+
+
+def test_cpio_eof_without_trailer_is_corrupt(cpio: CpioHandler) -> None:
+    data = cpio_newc([("a", OLD_TS, b"x")])
+    cut = data[: data.rindex(b"070701")]
     with pytest.raises(CorruptArchiveError):
-        cpio.newest_from_stream(io.BytesIO(data))
+        cpio.newest_from_stream(io.BytesIO(cut))
