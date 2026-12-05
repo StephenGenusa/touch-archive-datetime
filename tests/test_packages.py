@@ -900,3 +900,75 @@ def test_xar_header_size_too_small(xar: XarHandler, tmp_path: Path) -> None:
     path = write_file(tmp_path, "s.xar", bytes(data))
     with pytest.raises(CorruptArchiveError):
         xar.newest_timestamp(make_source(path, FileType.XAR))
+
+
+def raw_ar(members: list[tuple[bytes, bytes, int]]) -> bytes:
+    """Build ar bytes as `ar` does: ``(name field, payload, mtime)``.
+
+    The payload already includes any BSD name; the padding byte is ``\\n`` when
+    the size field is odd.
+    """
+    out = b"!<arch>\n"
+    for ident, payload, mtime in members:
+        out += (
+            ident.ljust(16)
+            + str(mtime).encode().ljust(12)
+            + b"0     0     100644  "
+            + str(len(payload)).encode().ljust(10)
+            + b"`\n"
+            + payload
+            + (b"\n" if len(payload) % 2 else b"")
+        )
+    return out
+
+
+def test_ar_bsd_odd_name_length_even_member(ar: ArHandler, tmp_path: Path) -> None:
+    data = raw_ar(
+        [(b"#1/3", b"abc" + b"1234", OLD_TS), (b"#1/3", b"xyz" + b"12", NEW_TS)]
+    )
+    # sizes 7 (odd, padded) and 5 (odd, padded at EOF)
+    path = write_file(tmp_path, "a.a", data)
+    assert ar.newest_timestamp(make_source(path, FileType.AR)) == NEW_TS
+
+
+def test_ar_bsd_name_and_data_sizes_mixed(ar: ArHandler, tmp_path: Path) -> None:
+    data = raw_ar(
+        [
+            (b"#1/3", b"abc" + b"1234", OLD_TS),
+            (b"#1/3", b"xyz" + b"12", OLD_TS),
+            (b"#1/5", b"hello" + b"123", NEW_TS),
+            (b"#1/4", b"four" + b"1", OLD_TS),
+        ]
+    )
+    path = write_file(tmp_path, "b.a", data)
+    assert ar.newest_timestamp(make_source(path, FileType.AR)) == NEW_TS
+
+
+def test_xar_utf16_doctype_toc_is_corrupt(xar: XarHandler, tmp_path: Path) -> None:
+    text = (
+        "<?xml version='1.0'?><!DOCTYPE xar [<!ENTITY a 'b'>]>"
+        "<xar><toc><file><mtime>2015-06-07T08:09:10Z</mtime></file></toc></xar>"
+    )
+    path = write_file(tmp_path, "u16.xar", build_xar(text.encode("utf-16")))
+    with pytest.raises(CorruptArchiveError):
+        xar.newest_timestamp(make_source(path, FileType.XAR))
+
+
+def test_xar_inflate_stops_at_declared_length(xar: XarHandler, tmp_path: Path) -> None:
+    toc = xar_toc("<mtime>2015-06-07T08:09:10Z</mtime>") + b" " * 5000
+    comp = zlib.compress(toc)
+    data = struct.pack(">4sHHQQI", b"xar!", 28, 1, len(comp), 100, 0) + comp
+    path = write_file(tmp_path, "d.xar", data)
+    with pytest.raises(CorruptArchiveError):
+        xar.newest_timestamp(make_source(path, FileType.XAR))
+
+
+def test_cpio_entry_cap_without_trailer_is_corrupt(
+    cpio: CpioHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import touch_archive.handlers.packages as packages
+
+    monkeypatch.setattr(packages, "MAX_ARCHIVE_ENTRIES", 1)
+    data = cpio_newc([("a", OLD_TS, b"x"), ("b", NEW_TS, b"y")])
+    with pytest.raises(CorruptArchiveError):
+        cpio.newest_from_stream(io.BytesIO(data))

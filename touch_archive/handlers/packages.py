@@ -14,7 +14,6 @@ import struct
 import zlib
 from collections.abc import Buffer, Iterator
 from typing import BinaryIO, ClassVar, Final
-from xml.etree import ElementTree
 
 from touch_archive.binary import BinaryReader
 from touch_archive.errors import CorruptArchiveError
@@ -31,6 +30,7 @@ from touch_archive.timestamps import (
     newest_valid,
     parse_iso_datetime,
 )
+from touch_archive.xmlsafe import parse_xml
 
 _CHUNK: Final[int] = 64 * 1024
 _HEAD_BYTES: Final[int] = 512
@@ -247,6 +247,8 @@ class ArHandler(ArchiveHandler):
                 start = position + self._HEADER_SIZE
                 if size > reader.size - start:
                     raise CorruptArchiveError("ar member extends past end of file")
+                member_size = size
+                member_end = start + size
                 if mtime:
                     outer.append(float(mtime))
                 name = header[:16].rstrip(b" ")
@@ -263,7 +265,8 @@ class ArHandler(ArchiveHandler):
                     ext = ".tar.lzma" if name.endswith(b".lzma") else ""
                     inner.append(self._inner_newest(handle, start, size, ext))
                 reader.advance_to(
-                    min(start + size + (size % 2), reader.size), current=position
+                    min(member_end + (member_size % 2), reader.size),
+                    current=position,
                 )
         return newest_valid(inner) or newest_valid(outer)
 
@@ -330,18 +333,19 @@ class ArHandler(ArchiveHandler):
                     return None
             else:
                 return None
-            tar_head = b""
-            while len(tar_head) < _HEAD_BYTES:
-                chunk = stream.read(_HEAD_BYTES - len(tar_head))
-                if not chunk:
-                    break
-                tar_head += chunk
-            handler = REGISTRY.find_stream_handler(tar_head)
-            if handler is None or handler is not REGISTRY.get(FileType.TAR):
-                return None
-            return handler.newest_from_stream(
-                io.BufferedReader(_Replay(tar_head, stream))
-            )
+            with stream:
+                tar_head = b""
+                while len(tar_head) < _HEAD_BYTES:
+                    chunk = stream.read(_HEAD_BYTES - len(tar_head))
+                    if not chunk:
+                        break
+                    tar_head += chunk
+                handler = REGISTRY.find_stream_handler(tar_head)
+                if handler is None or handler is not REGISTRY.get(FileType.TAR):
+                    return None
+                return handler.newest_from_stream(
+                    io.BufferedReader(_Replay(tar_head, stream))
+                )
 
 
 # --- RPM --------------------------------------------------------------------
@@ -514,7 +518,7 @@ class CpioHandler(StreamHandler):
             if name == _CPIO_TRAILER:
                 return newest_valid(mtimes)
             mtimes.append(float(mtime))
-        return newest_valid(mtimes)
+        raise CorruptArchiveError("cpio entry limit reached without a trailer")
 
     def _read_entry(self, stream: BinaryIO) -> tuple[int, bytes]:
         """Read one entry header and skip its data.
@@ -620,13 +624,8 @@ class XarHandler(ArchiveHandler):
                 raise CorruptArchiveError("bad xar header")
             reader.seek(header_size)
             compressed = reader.read_exact(comp_len)
-        toc = self._inflate(compressed)
-        if b"<!DOCTYPE" in toc or b"<!ENTITY" in toc:
-            raise CorruptArchiveError("xar TOC declares a DTD or entity")
-        try:
-            root = ElementTree.fromstring(toc)
-        except ElementTree.ParseError as exc:
-            raise CorruptArchiveError(f"bad xar TOC XML: {exc}") from exc
+        toc = self._inflate(compressed, uncomp_len)
+        root = parse_xml(toc)
         del toc
         table = root.find("toc")
         if root.tag != "xar" or table is None:
@@ -644,19 +643,23 @@ class XarHandler(ArchiveHandler):
         return newest_valid([parse_iso_datetime(created) if created else None])
 
     @staticmethod
-    def _inflate(compressed: bytes) -> bytes:
-        """Decompress the TOC without exceeding ``MAX_HEADER_ALLOC_BYTES``.
+    def _inflate(compressed: bytes, declared: int) -> bytearray:
+        """Decompress the TOC, never producing more than ``declared`` bytes.
 
-        Output is produced in bounded pieces and abandoned as soon as the cap
-        is crossed, so a zlib bomb never allocates more than the cap.
+        Output is produced in bounded pieces and abandoned as soon as it
+        exceeds the declared length (which the caller has already bounded by
+        ``MAX_HEADER_ALLOC_BYTES``), so a zlib bomb allocates almost nothing.
+
+        Args:
+            compressed: The zlib stream.
+            declared: ``toc_uncompressed_len`` from the header.
 
         Raises:
             CorruptArchiveError: On a zlib error, a truncated stream, or output
-                beyond the cap.
+                beyond the declared length.
         """
         decoder = zlib.decompressobj()
-        parts: list[bytes] = []
-        total = 0
+        out = bytearray()
         pending = compressed
         try:
             while not decoder.eof:
@@ -664,10 +667,9 @@ class XarHandler(ArchiveHandler):
                 pending = decoder.unconsumed_tail
                 if not piece and not pending and not decoder.eof:
                     raise CorruptArchiveError("truncated xar TOC")
-                total += len(piece)
-                if total > MAX_HEADER_ALLOC_BYTES:
-                    raise CorruptArchiveError("xar TOC expands beyond the size cap")
-                parts.append(piece)
+                out += piece
+                if len(out) > declared:
+                    raise CorruptArchiveError("xar TOC exceeds its declared size")
         except zlib.error as exc:
             raise CorruptArchiveError(f"bad xar TOC: {exc}") from exc
-        return b"".join(parts)
+        return out
