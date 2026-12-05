@@ -73,6 +73,8 @@ class BinaryReader:
         Raises:
             CorruptArchiveError: If the target is outside the data.
         """
+        if count < 0:
+            raise CorruptArchiveError(f"negative skip {count}")
         self.seek(self.tell() + count)
 
     def read_exact(self, count: int) -> bytes:
@@ -88,7 +90,11 @@ class BinaryReader:
             CorruptArchiveError: On a short read, a negative count, or a count
                 above ``MAX_HEADER_ALLOC_BYTES``.
         """
-        if count < 0 or count > MAX_HEADER_ALLOC_BYTES:
+        if (
+            count < 0
+            or count > MAX_HEADER_ALLOC_BYTES
+            or count > self.size - self.tell()
+        ):
             raise CorruptArchiveError(f"refusing to read {count} bytes")
         data = self._stream.read(count)
         if len(data) != count:
@@ -119,7 +125,8 @@ class BinaryReader:
             CorruptArchiveError: If no NUL is found within ``max_length``.
         """
         start = self.tell()
-        chunk = self._stream.read(max_length)
+        limit = min(max_length, self.size - start, MAX_HEADER_ALLOC_BYTES)
+        chunk = self._stream.read(max(limit, 0))
         end = chunk.find(b"\x00")
         if end < 0:
             raise CorruptArchiveError("unterminated string")

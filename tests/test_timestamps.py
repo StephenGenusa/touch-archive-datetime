@@ -1,5 +1,5 @@
 import struct
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 from touch_archive.timestamps import (
     datetime_to_timestamp,
@@ -75,3 +75,29 @@ def test_newest_valid() -> None:
     candidates = [None, OLD_TS, NEW_TS, 4354819200.0, 0.0, 100.0]
     assert newest_valid(candidates, now=NEW_TS + 1) == NEW_TS
     assert newest_valid([None, 0.0]) is None
+
+
+def test_parse_iso_datetime_rejects_short_text() -> None:
+    assert parse_iso_datetime("12") is None
+    assert parse_iso_datetime("June") is None
+
+
+def test_ecma167_negative_timezone() -> None:
+    raw = struct.pack(
+        "<HhBBBBBBBB", 0x1000 | (-300 & 0x0FFF), 2015, 6, 7, 3, 9, 10, 0, 0, 0
+    )
+    assert ecma167_to_timestamp(raw) == NEW_TS
+
+
+def test_ecma167_invalid_month() -> None:
+    raw = struct.pack("<HhBBBBBBBB", 0x1000, 2015, 13, 7, 8, 9, 10, 0, 0, 0)
+    assert ecma167_to_timestamp(raw) is None
+
+
+def test_newest_valid_default_now() -> None:
+    assert newest_valid([OLD_TS, NEW_TS, 4354819200.0]) == NEW_TS
+
+
+def test_datetime_to_timestamp_aware() -> None:
+    aware = datetime(2015, 6, 7, 8, 9, 10, tzinfo=UTC)
+    assert datetime_to_timestamp(aware) == NEW_TS

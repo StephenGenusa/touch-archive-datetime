@@ -130,26 +130,32 @@ class ArchiveSource:
     size: int
 
 
-MULTI_PART_EXTENSIONS: Final[tuple[str, ...]] = (
-    ".pkg.tar.zst",
-    ".pkg.tar.bz2",
-    ".pkg.tar.xz",
-    ".pkg.tar.gz",
-    ".tar.lzma",
-    ".tar.bz2",
-    ".tar.lz4",
-    ".tar.zst",
-    ".tar.gz",
-    ".tar.xz",
-    ".tar.lz",
-    ".tar.z",
-    ".cpio.lzma",
-    ".cpio.bz2",
-    ".cpio.lz4",
-    ".cpio.zst",
-    ".cpio.gz",
-    ".cpio.xz",
-    ".warc.gz",
+MULTI_PART_EXTENSIONS: Final[tuple[str, ...]] = tuple(
+    sorted(
+        (
+            ".pkg.tar.zst",
+            ".pkg.tar.bz2",
+            ".pkg.tar.xz",
+            ".pkg.tar.gz",
+            ".tar.lzma",
+            ".tar.bz2",
+            ".tar.lz4",
+            ".tar.zst",
+            ".tar.gz",
+            ".tar.xz",
+            ".tar.lz",
+            ".tar.z",
+            ".cpio.lzma",
+            ".cpio.bz2",
+            ".cpio.lz4",
+            ".cpio.zst",
+            ".cpio.gz",
+            ".cpio.xz",
+            ".warc.gz",
+        ),
+        key=len,
+        reverse=True,
+    )
 )
 
 _ZIP_EXTENSIONS: Final[frozenset[str]] = frozenset(
@@ -169,7 +175,7 @@ _TAR_EXTENSIONS: Final[frozenset[str]] = frozenset(
         ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz",
         ".txz", ".tar.lzma", ".tar.zst", ".tzst", ".gem",
         ".tar.lz", ".tlz", ".tar.lz4", ".tlz4", ".tar.z", ".taz", ".crate",
-        ".cbt", ".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz",
+        ".cbt", ".pkg.tar.zst", ".pkg.tar.bz2", ".pkg.tar.xz", ".pkg.tar.gz",
     }
 )  # fmt: skip
 

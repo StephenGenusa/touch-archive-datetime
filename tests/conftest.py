@@ -48,14 +48,19 @@ def make_source(path: Path, file_type: FileType) -> ArchiveSource:
 
 
 def assert_robust(
-    handler: ArchiveHandler, file_type: FileType, data: bytes, tmp_path: Path
+    handler: ArchiveHandler,
+    file_type: FileType,
+    data: bytes,
+    tmp_path: Path,
+    *,
+    name: str = "robust.bin",
 ) -> None:
     """Check a handler survives truncated and corrupted input.
 
     Every call must return ``float | None`` or raise ``CorruptArchiveError``,
     within two seconds.
     """
-    cases: list[bytes] = []
+    cases: list[bytes] = [data]
     for i in range(64):
         cases.append(data[: len(data) * i // 64])
     rng = random.Random(0)
@@ -64,7 +69,7 @@ def assert_robust(
         if mutated:
             mutated[rng.randrange(len(mutated))] = rng.randrange(256)
         cases.append(bytes(mutated))
-    path = tmp_path / "robust.bin"
+    path = tmp_path / name
     for case in cases:
         path.write_bytes(case)
         source = make_source(path, file_type)
@@ -74,5 +79,5 @@ def assert_robust(
         except CorruptArchiveError:
             result = None
         elapsed = time.monotonic() - start
-        assert result is None or isinstance(result, float)
+        assert result is None or type(result) is float
         assert elapsed < MAX_CALL_SECONDS

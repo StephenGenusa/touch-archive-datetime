@@ -67,3 +67,27 @@ def test_open(tmp_path) -> None:
     with BinaryReader.open(path) as r:
         assert r.size == 3
         assert r.read_exact(3) == b"xyz"
+
+
+def test_read_exact_negative_or_beyond_remaining_raises() -> None:
+    stream = io.BytesIO(b"abcd")
+    r = BinaryReader(stream, 4)
+    r.seek(1)
+    with pytest.raises(CorruptArchiveError):
+        r.read_exact(-1)
+    with pytest.raises(CorruptArchiveError):
+        r.read_exact(4)
+    assert stream.tell() == 1
+
+
+def test_skip_negative_raises() -> None:
+    r = reader(b"abcd")
+    r.seek(2)
+    with pytest.raises(CorruptArchiveError):
+        r.skip(-1)
+
+
+def test_read_cstring_clamped_to_remaining() -> None:
+    r = reader(b"abc")
+    with pytest.raises(CorruptArchiveError):
+        r.read_cstring(max_length=10**12)

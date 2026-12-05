@@ -13,6 +13,7 @@ from dateutil import parser as dateutil_parser
 from touch_archive.models import MIN_VALID_TIMESTAMP
 
 _COMPACT_ISO = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$")
+_YEAR = re.compile(r"\d{4}")
 _FILETIME_UNIX_EPOCH = 116444736000000000
 _HFS_UNIX_DELTA = 2082844800
 _VHD_UNIX_DELTA = 946684800
@@ -165,6 +166,8 @@ def parse_iso_datetime(text: str) -> float | None:
         POSIX seconds, or ``None`` if unparseable.
     """
     text = text.strip()
+    if len(text) < 8 or not _YEAR.search(text):
+        return None
     try:
         compact = _COMPACT_ISO.match(text)
         if compact:
@@ -174,7 +177,7 @@ def parse_iso_datetime(text: str) -> float | None:
             try:
                 moment = datetime.fromisoformat(text)
             except ValueError:
-                moment = dateutil_parser.parse(text)
+                moment = dateutil_parser.parse(text, default=datetime(1970, 1, 1))
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
         return moment.timestamp()
